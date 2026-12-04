@@ -1203,4 +1203,12 @@ config MACSMC_POWER
 
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
+config BATTERY_H918_PMI8996
+	tristate "LG H918 PMI8996 battery and charger telemetry"
+	depends on OF && MFD_SPMI_PMIC && IIO && REGULATOR
+	help
+	  Expose the retained PMI8996 fuel-gauge profile and SMBCHG status
+	  on the LG V20 H918. Does not configure charging or load a profile.
+	  The initial implementation supports FG MEMIF digital revision 3.
+
 endif # POWER_SUPPLY

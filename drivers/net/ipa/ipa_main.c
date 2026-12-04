@@ -1020,7 +1020,25 @@ static struct platform_driver ipa_driver = {
 	},
 };
 
-module_platform_driver(ipa_driver);
+/* The experimental H918 backend owns the IPA platform driver name on H918
+ * so unmodified ModemManager can recognize the modem network port. Never
+ * register two platform drivers with the same name on that machine.
+ */
+static int __init ipa_driver_init(void)
+{
+	if (IS_ENABLED(CONFIG_QCOM_IPA_H918_DIAG) &&
+	    of_machine_is_compatible("lg,h918"))
+		return -ENODEV;
+
+	return platform_driver_register(&ipa_driver);
+}
+module_init(ipa_driver_init);
+
+static void __exit ipa_driver_exit(void)
+{
+	platform_driver_unregister(&ipa_driver);
+}
+module_exit(ipa_driver_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Qualcomm IP Accelerator device driver");

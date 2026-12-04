@@ -11,6 +11,9 @@
 #include <linux/bitops.h>
 #include <linux/regulator/consumer.h>
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
+#include <linux/of_platform.h>
+#include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/slimbus.h>
@@ -159,7 +162,7 @@
 	{"AMIC MUX" #id, "ADC5", "ADC5"},		\
 	{"AMIC MUX" #id, "ADC6", "ADC6"}
 
-#define NUM_CODEC_DAIS          7
+#define NUM_CODEC_DAIS          8
 
 enum {
 	WCD9335_RX0 = 0,
@@ -295,11 +298,21 @@ struct wcd_slim_codec_dai_data {
 	struct slim_stream_runtime *sruntime;
 };
 
+/* Tasha v2.0 SoundWire bridge, as documented by the LG downstream driver. */
+#define WCD9335_SWR_BRIDGE_FIRST 0x0c29
+#define WCD9335_SWR_BRIDGE_LAST  0x0c38
+#define WCD9335_SWR_CONTROL     0x0d43
+#define WCD9335_NPL_DLY_TEST_1  0x803b
+#define WCD9335_IRQ_SOUNDWIRE   20
+
 struct wcd9335_codec {
 	struct device *dev;
 	struct clk *mclk;
 	struct clk *native_clk;
 	u32 mclk_rate;
+	struct clk_hw swr_clk;
+	struct mutex mclk_lock;
+	bool initialized;
 
 	struct slim_device *slim;
 	struct slim_device *slim_ifc_dev;
@@ -554,6 +567,7 @@ static const char * const rx_hph_mode_mux_text[] = {
 
 static const char *const slim_rx_mux_text[] = {
 	"ZERO", "AIF1_PB", "AIF2_PB", "AIF3_PB", "AIF4_PB",
+	"AIF_MIX1_PB",
 };
 
 static const char * const adc_mux_text[] = {
@@ -1308,6 +1322,10 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
 		list_add_tail(&wcd->rx_chs[port_id].list,
 			      &wcd->dai[AIF4_PB].slim_ch_list);
 		break;
+	case 5:
+		list_add_tail(&wcd->rx_chs[port_id].list,
+			      &wcd->dai[AIF_MIX1_PB].slim_ch_list);
+		break;
 	default:
 		dev_err(wcd->dev, "Unknown AIF %d\n", wcd->rx_port_value[port_id]);
 		goto err;
@@ -1780,6 +1798,11 @@ static int wcd9335_slim_set_hw_params(struct wcd9335_codec *wcd,
 	}
 
 	dai_data->sruntime = slim_stream_allocate(wcd->slim, "WCD9335-SLIM");
+	if (IS_ERR(dai_data->sruntime)) {
+		ret = PTR_ERR(dai_data->sruntime);
+		dai_data->sruntime = NULL;
+		goto err;
+	}
 
 	return 0;
 
@@ -1949,7 +1972,14 @@ static int wcd9335_hw_params(struct snd_pcm_substream *substream,
 	}
 
 	wcd->dai[dai->id].sconfig.rate = params_rate(params);
-	wcd9335_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
+	ret = wcd9335_slim_set_hw_params(wcd, &wcd->dai[dai->id], substream->stream);
+	if (ret)
+		return ret;
+	if (dai->id == AIF_MIX1_PB)
+		dev_info(wcd->dev, "Tasha MIX1: %u Hz, %u bits, %u ports, mask %#lx\n",
+			 params_rate(params), params_width(params),
+			 wcd->dai[dai->id].sconfig.ch_count,
+			 wcd->dai[dai->id].sconfig.port_mask);
 
 	return 0;
 }
@@ -1960,6 +1990,7 @@ static int wcd9335_trigger(struct snd_pcm_substream *substream, int cmd,
 	struct wcd_slim_codec_dai_data *dai_data;
 	struct wcd9335_codec *wcd;
 	struct slim_stream_config *cfg;
+	int ret;
 
 	wcd = snd_soc_component_get_drvdata(dai->component);
 
@@ -1970,14 +2001,40 @@ static int wcd9335_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		cfg = &dai_data->sconfig;
-		slim_stream_prepare(dai_data->sruntime, cfg);
-		slim_stream_enable(dai_data->sruntime);
+		if (!dai_data->sruntime)
+			return -EINVAL;
+		dev_info(wcd->dev, "H918 AUDIO14 %s cmd=%d rate=%u bits=%u channels=%u mask=%#lx\n",
+			 dai->name, cmd, cfg->rate, cfg->bps, cfg->ch_count,
+			 cfg->port_mask);
+		{
+			struct wcd9335_slim_ch *ch;
+
+			list_for_each_entry(ch, &dai_data->slim_ch_list, list)
+				dev_info(wcd->dev, "H918 AUDIO14 %s port=%u channel=%u shift=%u\n",
+					 dai->name, ch->port, ch->ch_num, ch->shift);
+		}
+		ret = slim_stream_prepare(dai_data->sruntime, cfg);
+		dev_info(wcd->dev, "H918 AUDIO14 %s prepare=%d\n", dai->name, ret);
+		if (ret)
+			return ret;
+		ret = slim_stream_enable(dai_data->sruntime);
+		dev_info(wcd->dev, "H918 AUDIO14 %s enable=%d\n", dai->name, ret);
+		if (ret) {
+			slim_stream_unprepare(dai_data->sruntime);
+			return ret;
+		}
+		if (dai->id == AIF_MIX1_PB)
+			dev_info(wcd->dev, "Tasha MIX1 SLIM stream enabled\n");
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		slim_stream_disable(dai_data->sruntime);
-		slim_stream_unprepare(dai_data->sruntime);
+		if (!dai_data->sruntime)
+			return 0;
+		ret = slim_stream_disable(dai_data->sruntime);
+		dev_info(wcd->dev, "H918 AUDIO14 %s cmd=%d disable=%d\n", dai->name, cmd, ret);
+		ret = slim_stream_unprepare(dai_data->sruntime);
+		dev_info(wcd->dev, "H918 AUDIO14 %s unprepare=%d\n", dai->name, ret);
 		break;
 	default:
 		break;
@@ -2033,6 +2090,7 @@ static int wcd9335_get_channel_map(const struct snd_soc_dai *dai,
 	case AIF2_PB:
 	case AIF3_PB:
 	case AIF4_PB:
+	case AIF_MIX1_PB:
 		if (!rx_slot || !rx_num) {
 			dev_err(wcd->dev, "Invalid rx_slot %p or rx_num %p\n",
 				rx_slot, rx_num);
@@ -2172,6 +2230,20 @@ static struct snd_soc_dai_driver wcd9335_slim_dais[] = {
 			.rate_max = 384000,
 			.channels_min = 1,
 			.channels_max = 2,
+		},
+		.ops = &wcd9335_dai_ops,
+	},
+	[7] = {
+		.name = "wcd9335_mix_rx1",
+		.id = AIF_MIX1_PB,
+		.playback = {
+			.stream_name = "AIF Mix Playback",
+			.rates = WCD9335_RATES_MASK | WCD9335_FRAC_RATES_MASK,
+			.formats = WCD9335_FORMATS_S16_S24_LE,
+			.rate_min = 8000,
+			.rate_max = 192000,
+			.channels_min = 1,
+			.channels_max = 8,
 		},
 		.ops = &wcd9335_dai_ops,
 	},
@@ -2409,6 +2481,15 @@ static const struct snd_soc_dapm_route wcd9335_audio_map[] = {
 	{"SLIM RX6 MUX", "AIF4_PB", "AIF4 PB"},
 	{"SLIM RX7 MUX", "AIF4_PB", "AIF4 PB"},
 
+	{"SLIM RX0 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX1 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX2 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX3 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX4 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX5 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX6 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+	{"SLIM RX7 MUX", "AIF_MIX1_PB", "AIF MIX1 PB"},
+
 	{"SLIM RX0", NULL, "SLIM RX0 MUX"},
 	{"SLIM RX1", NULL, "SLIM RX1 MUX"},
 	{"SLIM RX2", NULL, "SLIM RX2 MUX"},
@@ -2472,6 +2553,11 @@ static const struct snd_soc_dapm_route wcd9335_audio_map[] = {
 	{"RX INT6 DAC", NULL, "RX_BIAS"},
 	{"LINEOUT4 PA", NULL, "RX INT6 DAC"},
 	{"LINEOUT4", NULL, "LINEOUT4 PA"},
+
+	/* Tasha internal SoundWire speaker output */
+	{"RX INT7 Speaker Chain", NULL, "RX INT7 INTERP"},
+	{"RX INT7 Speaker Chain", NULL, "RX_BIAS"},
+	{"SPK1 OUT", NULL, "RX INT7 Speaker Chain"},
 
 	/* SLIMBUS Connections */
 	{"AIF1 CAP", NULL, "AIF1_CAP Mixer"},
@@ -3867,6 +3953,35 @@ static int wcd9335_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+/* H918 AUDIO14: read actual codec state, not only the regmap cache. */
+static void wcd9335_h918_dump_ear(struct snd_soc_component *comp)
+{
+	struct wcd9335_codec *wcd = dev_get_drvdata(comp->dev);
+	static const unsigned int regs[] = {
+		WCD9335_CDC_RX_INP_MUX_RX_INT0_CFG0,
+		WCD9335_CDC_RX_INP_MUX_RX_INT0_CFG1,
+		WCD9335_CDC_RX0_RX_PATH_CTL,
+		WCD9335_CDC_RX0_RX_PATH_CFG0,
+		WCD9335_CDC_RX0_RX_PATH_CFG1,
+		WCD9335_CDC_RX0_RX_PATH_MIX_CTL,
+		WCD9335_CDC_RX0_RX_VOL_CTL,
+		WCD9335_ANA_EAR,
+		WCD9335_CODEC_RPM_CLK_MCLK_CFG,
+		WCD9335_CDC_CLK_RST_CTRL_MCLK_CONTROL,
+		WCD9335_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
+	};
+	unsigned int value;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read_bypassed(wcd->regmap, regs[i], &value);
+		if (ret)
+			dev_warn(wcd->dev, "H918 AUDIO14 EAR reg %#06x error=%d\n", regs[i], ret);
+		else
+			dev_info(wcd->dev, "H918 AUDIO14 EAR reg %#06x = %#04x\n", regs[i], value);
+	}
+}
+
 static int wcd9335_codec_enable_ear_pa(struct snd_soc_dapm_widget *w,
 				       struct snd_kcontrol *kc, int event)
 {
@@ -3890,6 +4005,7 @@ static int wcd9335_codec_enable_ear_pa(struct snd_soc_dapm_widget *w,
 					WCD9335_CDC_RX0_RX_PATH_MIX_CTL,
 					WCD9335_CDC_RX_PGA_MUTE_EN_MASK,
 					WCD9335_CDC_RX_PGA_MUTE_DISABLE);
+		wcd9335_h918_dump_ear(comp);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		/* 5ms sleep is required after PA is disabled as per
@@ -4030,11 +4146,9 @@ static void wcd9335_teardown_irqs(struct wcd9335_codec *wcd)
 static void wcd9335_cdc_sido_ccl_enable(struct wcd9335_codec *wcd,
 					bool ccl_flag)
 {
-	struct snd_soc_component *comp = wcd->component;
-
 	if (ccl_flag) {
 		if (++wcd->sido_ccl_cnt == 1)
-			snd_soc_component_write(comp, WCD9335_SIDO_SIDO_CCL_10,
+			regmap_write(wcd->regmap, WCD9335_SIDO_SIDO_CCL_10,
 					WCD9335_SIDO_SIDO_CCL_DEF_VALUE);
 	} else {
 		if (wcd->sido_ccl_cnt == 0) {
@@ -4042,7 +4156,7 @@ static void wcd9335_cdc_sido_ccl_enable(struct wcd9335_codec *wcd,
 			return;
 		}
 		if (--wcd->sido_ccl_cnt == 0)
-			snd_soc_component_write(comp, WCD9335_SIDO_SIDO_CCL_10,
+			regmap_write(wcd->regmap, WCD9335_SIDO_SIDO_CCL_10,
 				WCD9335_SIDO_SIDO_CCL_10_ICHARG_PWR_SEL_C320FF);
 	}
 }
@@ -4161,33 +4275,113 @@ static int wcd9335_disable_master_bias(struct wcd9335_codec *wcd)
 }
 
 static int wcd9335_cdc_req_mclk_enable(struct wcd9335_codec *wcd,
-				     bool enable)
+                                     bool enable)
 {
 	int ret = 0;
 
+	/* Take the CCF reference outside the codec mutex to avoid lock inversion. */
 	if (enable) {
-		wcd9335_cdc_sido_ccl_enable(wcd, true);
 		ret = clk_prepare_enable(wcd->mclk);
-		if (ret) {
-			dev_err(wcd->dev, "%s: ext clk enable failed\n",
-				__func__);
-			goto err;
-		}
-		/* get BG */
+		if (ret)
+			return ret;
+		mutex_lock(&wcd->mclk_lock);
+		wcd9335_cdc_sido_ccl_enable(wcd, true);
 		wcd9335_enable_master_bias(wcd);
-		/* get MCLK */
-		wcd9335_enable_mclk(wcd);
-
+		ret = wcd9335_enable_mclk(wcd);
+		if (ret) {
+			wcd9335_disable_master_bias(wcd);
+			wcd9335_cdc_sido_ccl_enable(wcd, false);
+		}
+		mutex_unlock(&wcd->mclk_lock);
+		if (ret)
+			clk_disable_unprepare(wcd->mclk);
 	} else {
-		/* put MCLK */
+		mutex_lock(&wcd->mclk_lock);
 		wcd9335_disable_mclk(wcd);
-		/* put BG */
 		wcd9335_disable_master_bias(wcd);
-		clk_disable_unprepare(wcd->mclk);
 		wcd9335_cdc_sido_ccl_enable(wcd, false);
+		mutex_unlock(&wcd->mclk_lock);
+		clk_disable_unprepare(wcd->mclk);
 	}
-err:
 	return ret;
+}
+
+static int wcd9335_swr_clk_prepare(struct clk_hw *hw)
+{
+	struct wcd9335_codec *wcd = container_of(hw, struct wcd9335_codec, swr_clk);
+	int ret;
+
+	ret = regmap_update_bits(wcd->regmap, WCD9335_NPL_DLY_TEST_1, 0x10, 0);
+	if (ret)
+		return ret;
+	ret = wcd9335_cdc_req_mclk_enable(wcd, true);
+	if (ret)
+		goto restore_npl;
+	ret = regmap_update_bits(wcd->regmap, WCD9335_CODEC_RPM_CLK_GATE,
+				 WCD9335_CODEC_RPM_CLK_GATE_MCLK_GATE_MASK, 0);
+	if (!ret)
+		ret = regmap_update_bits(wcd->regmap, WCD9335_CODEC_RPM_CLK_MCLK_CFG,
+				 WCD9335_CODEC_RPM_CLK_MCLK_CFG_MCLK_MASK,
+				 WCD9335_CODEC_RPM_CLK_MCLK_CFG_9P6MHZ);
+	if (!ret)
+		ret = regmap_update_bits(wcd->regmap, WCD9335_SWR_CONTROL, 1, 1);
+	if (!ret)
+		return 0;
+	wcd9335_cdc_req_mclk_enable(wcd, false);
+restore_npl:
+	regmap_update_bits(wcd->regmap, WCD9335_NPL_DLY_TEST_1, 0x10, 0x10);
+	return ret;
+}
+
+static void wcd9335_swr_clk_unprepare(struct clk_hw *hw)
+{
+	struct wcd9335_codec *wcd = container_of(hw, struct wcd9335_codec, swr_clk);
+
+	regmap_update_bits(wcd->regmap, WCD9335_SWR_CONTROL, 1, 0);
+	wcd9335_cdc_req_mclk_enable(wcd, false);
+	regmap_update_bits(wcd->regmap, WCD9335_NPL_DLY_TEST_1, 0x10, 0x10);
+}
+
+static unsigned long wcd9335_swr_clk_recalc_rate(struct clk_hw *hw,
+                                                unsigned long parent_rate)
+{
+	return 9600000;
+}
+
+static const struct clk_ops wcd9335_swr_clk_ops = {
+	.prepare = wcd9335_swr_clk_prepare,
+	.unprepare = wcd9335_swr_clk_unprepare,
+	.recalc_rate = wcd9335_swr_clk_recalc_rate,
+};
+
+static int wcd9335_register_soundwire(struct wcd9335_codec *wcd)
+{
+	struct device *dev = wcd->dev;
+	struct clk_init_data init = {
+		.ops = &wcd9335_swr_clk_ops,
+	};
+	struct device_node *child;
+	int ret;
+
+	child = of_get_compatible_child(dev->of_node, "qcom,wcd9335-soundwire");
+	if (!child)
+		return 0;
+	if (!of_device_is_available(child)) {
+		of_node_put(child);
+		return 0;
+	}
+	of_node_put(child);
+	init.name = devm_kasprintf(dev, GFP_KERNEL, "%s-swr", dev_name(dev));
+	if (!init.name)
+		return -ENOMEM;
+	wcd->swr_clk.init = &init;
+	ret = devm_clk_hw_register(dev, &wcd->swr_clk);
+	if (ret)
+		return ret;
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &wcd->swr_clk);
+	if (ret)
+		return ret;
+	return devm_of_platform_populate(dev);
 }
 
 static void wcd9335_codec_apply_sido_voltage(struct wcd9335_codec *wcd,
@@ -4271,8 +4465,101 @@ static int wcd9335_codec_enable_mclk(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+/* WCD9335_CDC_BOOST0_BOOST_PATH_CTL, from the downstream Tasha map.
+ * This is the codec's digital speaker chain, not the external WSA boost.
+ */
+#define WCD9335_TASHA_BOOST0_PATH_CTL 0x0c19
+
+static void wcd9335_tasha_dump_rx7(struct wcd9335_codec *wcd)
+{
+	static const unsigned int regs[] = {
+		WCD9335_CDC_RX_INP_MUX_RX_INT7_CFG0,
+		WCD9335_CDC_RX_INP_MUX_RX_INT7_CFG1,
+		WCD9335_CDC_RX7_RX_PATH_CTL,
+		WCD9335_CDC_RX7_RX_PATH_CFG0,
+		WCD9335_CDC_RX7_RX_PATH_CFG1,
+		WCD9335_CDC_RX7_RX_PATH_MIX_CTL,
+		WCD9335_CDC_RX7_RX_VOL_CTL,
+		WCD9335_TASHA_BOOST0_PATH_CTL,
+		WCD9335_CDC_BOOST0_BOOST_CTL,
+		WCD9335_CDC_BOOST0_BOOST_CFG1,
+		WCD9335_CDC_BOOST0_BOOST_CFG2,
+		WCD9335_CODEC_RPM_CLK_MCLK_CFG,
+		WCD9335_CDC_CLK_RST_CTRL_MCLK_CONTROL,
+		WCD9335_CDC_CLK_RST_CTRL_FS_CNT_CONTROL,
+		WCD9335_SWR_CONTROL,
+	};
+	unsigned int val;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = regmap_read_bypassed(wcd->regmap, regs[i], &val);
+		if (ret)
+			dev_warn(wcd->dev, "Tasha RX7 reg %#06x read failed: %d\n",
+				 regs[i], ret);
+		else
+			dev_info(wcd->dev, "Tasha RX7 reg %#06x = %#04x\n",
+				 regs[i], val);
+	}
+}
+
+static int wcd9335_tasha_spk_event(struct snd_soc_dapm_widget *w,
+				   struct snd_kcontrol *kc, int event)
+{
+	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
+	struct wcd9335_codec *wcd = dev_get_drvdata(comp->dev);
+	int ret;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		/* LG's CONFIG_MACH_LGE initialization selects 0x58 for
+		 * BOOST0, rather than the generic 0x50. This is the codec
+		 * digital chain, not the amplifier high-voltage boost.
+		 */
+		ret = regmap_write_bits(wcd->regmap,
+				WCD9335_CDC_BOOST0_BOOST_CTL, 0x7c, 0x58);
+		if (ret)
+			return ret;
+		ret = regmap_write_bits(wcd->regmap,
+				WCD9335_TASHA_BOOST0_PATH_CTL, 0x10, 0x10);
+		if (ret)
+			return ret;
+		ret = regmap_write_bits(wcd->regmap,
+				WCD9335_CDC_RX7_RX_PATH_CFG1, 0x01, 0x01);
+		if (ret)
+			return ret;
+		return 0;
+	case SND_SOC_DAPM_POST_PMU:
+		/* Unmute only after the interpolator has been powered. */
+		ret = regmap_write_bits(wcd->regmap,
+				WCD9335_CDC_RX7_RX_PATH_CTL, 0x10, 0);
+		if (ret)
+			return ret;
+		ret = regmap_write_bits(wcd->regmap,
+				WCD9335_CDC_RX7_RX_PATH_MIX_CTL, 0x10, 0);
+		if (ret)
+			return ret;
+		wcd9335_tasha_dump_rx7(wcd);
+		return 0;
+	case SND_SOC_DAPM_PRE_PMD:
+		return regmap_write_bits(wcd->regmap,
+				WCD9335_CDC_RX7_RX_PATH_CTL, 0x10, 0x10);
+	case SND_SOC_DAPM_POST_PMD:
+		regmap_write_bits(wcd->regmap,
+				WCD9335_CDC_RX7_RX_PATH_CFG1, 0x01, 0);
+		return regmap_write_bits(wcd->regmap,
+				WCD9335_TASHA_BOOST0_PATH_CTL, 0x10, 0);
+	}
+	return 0;
+}
+
 static const struct snd_soc_dapm_widget wcd9335_dapm_widgets[] = {
-	/* TODO SPK1 & SPK2 OUT*/
+	SND_SOC_DAPM_OUTPUT("SPK1 OUT"),
+	SND_SOC_DAPM_MIXER_E("RX INT7 Speaker Chain", SND_SOC_NOPM, 0, 0,
+			   NULL, 0, wcd9335_tasha_spk_event,
+			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+			   SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD),
+	/* TODO SPK2 OUT */
 	SND_SOC_DAPM_OUTPUT("EAR"),
 	SND_SOC_DAPM_OUTPUT("HPHL"),
 	SND_SOC_DAPM_OUTPUT("HPHR"),
@@ -4291,6 +4578,9 @@ static const struct snd_soc_dapm_widget wcd9335_dapm_widgets[] = {
 				SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_AIF_IN_E("AIF4 PB", "AIF4 Playback", 0, SND_SOC_NOPM,
 				AIF4_PB, 0, wcd9335_codec_enable_slim,
+				SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_AIF_IN_E("AIF MIX1 PB", "AIF Mix Playback", 0, SND_SOC_NOPM,
+				AIF_MIX1_PB, 0, wcd9335_codec_enable_slim,
 				SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_MUX("SLIM RX0 MUX", SND_SOC_NOPM, WCD9335_RX0, 0,
 				&slim_rx_mux[WCD9335_RX0]),
@@ -4895,6 +5185,7 @@ static bool wcd9335_is_volatile_register(struct device *dev, unsigned int reg)
 {
 	switch (reg) {
 	case WCD9335_INTR_PIN1_STATUS0...WCD9335_INTR_PIN2_CLEAR3:
+	case WCD9335_SWR_BRIDGE_FIRST...WCD9335_SWR_BRIDGE_LAST:
 	case WCD9335_ANA_MBHC_RESULT_3:
 	case WCD9335_ANA_MBHC_RESULT_2:
 	case WCD9335_ANA_MBHC_RESULT_1:
@@ -4944,6 +5235,15 @@ static const struct regmap_config wcd9335_ifc_regmap_config = {
 };
 
 static const struct regmap_irq wcd9335_codec_irqs[] = {
+	[WCD9335_IRQ_SOUNDWIRE] = {
+		.reg_offset = 2,
+		.mask = BIT(4),
+		.type = {
+			.type_reg_offset = 2,
+			.types_supported = IRQ_TYPE_EDGE_BOTH,
+			.type_reg_mask = BIT(4),
+		},
+	},
 	/* INTR_REG 0 */
 	[WCD9335_IRQ_SLIMBUS] = {
 		.reg_offset = 0,
@@ -5083,6 +5383,7 @@ static int wcd9335_slim_probe(struct slim_device *slim)
 		return	-ENOMEM;
 
 	wcd->dev = dev;
+	mutex_init(&wcd->mclk_lock);
 	ret = wcd9335_parse_dt(wcd);
 	if (ret)
 		return ret;
@@ -5112,6 +5413,8 @@ static int wcd9335_slim_status(struct slim_device *sdev,
 	int ret;
 
 	wcd = dev_get_drvdata(dev);
+	if (status != SLIM_DEVICE_STATUS_UP || wcd->initialized)
+		return 0;
 
 	ifc_dev_np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
 	if (!ifc_dev_np) {
@@ -5162,7 +5465,14 @@ static int wcd9335_slim_status(struct slim_device *sdev,
 		return ret;
 	}
 
-	wcd9335_probe(wcd);
+	ret = wcd9335_probe(wcd);
+	if (ret)
+		return ret;
+	wcd->initialized = true;
+	/* A failed experimental speaker bus must not remove the working codec. */
+	ret = wcd9335_register_soundwire(wcd);
+	if (ret)
+		dev_warn(dev, "SoundWire child registration failed: %d\n", ret);
 
 	return 0;
 }

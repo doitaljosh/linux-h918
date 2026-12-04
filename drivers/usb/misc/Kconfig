@@ -359,3 +359,10 @@ config USB_ONBOARD_DEV_USB5744
 	  during hub start-up configuration stage. It is must to enable this
 	  option on AMD Kria KR260 Robotics Starter Kit as this hub is
 	  connected to USB-SD converter which mounts the root filesystem.
+
+config USB_H918_ANX7688_DIAG
+	tristate "LG H918 ANX7688 USB-C controller"
+	depends on I2C && GPIOLIB && REGULATOR && EXTCON && TYPEC
+	help
+	  LG V20 basic Type-C role and 5V power integration with legacy DWC3.
+	  Runtime opt-in; no USB PD contract or EEPROM programming.

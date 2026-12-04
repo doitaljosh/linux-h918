@@ -162,6 +162,14 @@ config QCOM_RPMH
 	  of hardware components aggregate requests for these resources and
 	  help apply the aggregated state on the resource.
 
+config QCOM_SNS_REG
+	tristate "Qualcomm Sensors Registry service"
+	depends on ARCH_QCOM && QRTR && QCOM_RPROC_COMMON
+	select QCOM_QMI_HELPERS
+	select AUXILIARY_BUS
+	help
+	  Serve the original sensor registry firmware to the sensor DSP.
+
 config QCOM_SMEM
 	tristate "Qualcomm Shared Memory Manager (SMEM)"
 	depends on HWSPINLOCK

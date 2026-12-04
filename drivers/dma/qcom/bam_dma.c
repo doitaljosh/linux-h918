@@ -59,12 +59,19 @@ struct bam_desc_hw {
 #define DESC_FLAG_EOB BIT(13)
 #define DESC_FLAG_NWD BIT(12)
 #define DESC_FLAG_CMD BIT(11)
+#define DESC_FLAG_IMM BIT(8)
+
+/* IPA v2.5: AP command, LAN and WAN pipes only. */
+#define H918_IPA_PIPES GENMASK(5, 2)
+#define H918_IPA_CMD_PIPE 3
+#define H918_BAM_EE0_ATTR 0x300c
 
 struct bam_async_desc {
 	struct virt_dma_desc vd;
 
 	u32 num_desc;
 	u32 xfer_len;
+	size_t rx_transferred;
 
 	/* transaction flags, EOT|EOB|NWD */
 	u16 flags;
@@ -419,6 +426,8 @@ struct bam_device {
 	u32 ee;
 	bool controlled_remotely;
 	bool powered_remotely;
+	bool h918_ipa;
+	spinlock_t irq_mask_lock;
 	u32 active_channels;
 
 	const struct reg_offset_data *layout;
@@ -538,9 +547,11 @@ static void bam_chan_init_hw(struct bam_chan *bchan,
 			bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
 
 	/* unmask the specific pipe and EE combo */
-	val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
-	val |= BIT(bchan->id);
-	writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+	scoped_guard(spinlock, &bdev->irq_mask_lock) {
+		val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+		val |= BIT(bchan->id);
+		writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+	}
 
 	/* don't allow cpu to reorder the channel enable done below */
 	wmb();
@@ -572,6 +583,29 @@ static int bam_alloc_chan(struct dma_chan *chan)
 
 	if (bchan->fifo_virt)
 		return 0;
+
+	if (bdev->h918_ipa) {
+		u32 ctrl, mask, attr;
+		int ret;
+
+		if (!(BIT(bchan->id) & H918_IPA_PIPES))
+			return -EPERM;
+		ret = pm_runtime_resume_and_get(bdev->dev);
+		if (ret < 0)
+			return ret;
+		ctrl = readl(bam_addr(bdev, bchan->id, BAM_P_CTRL));
+		mask = readl(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+		attr = readl(bdev->regs + H918_BAM_EE0_ATTR);
+		pm_runtime_mark_last_busy(bdev->dev);
+		pm_runtime_put_autosuspend(bdev->dev);
+		if (!(attr & BIT(31)) || !(attr & BIT(bchan->id)) ||
+		    (ctrl & P_EN) || (mask & BIT(bchan->id))) {
+			dev_err(bdev->dev, "IPA04: pipe %u not available (ctrl=%#x mask=%#x attr=%#x)\n",
+				bchan->id, ctrl, mask, attr);
+			return -EBUSY;
+		}
+		dev_info(bdev->dev, "IPA04: AP pipe %u idle and visible\n", bchan->id);
+	}
 
 	/* allocate FIFO descriptor space, but only if necessary */
 	bchan->fifo_virt = dma_alloc_wc(bdev->dev, BAM_DESC_FIFO_SIZE,
@@ -606,6 +640,9 @@ static void bam_free_chan(struct dma_chan *chan)
 	if (ret < 0)
 		return;
 
+	if (bdev->h918_ipa && !bchan->fifo_virt)
+		goto err;
+
 	vchan_free_chan_resources(to_virt_chan(chan));
 
 	if (!list_empty(&bchan->desc_list)) {
@@ -613,20 +650,22 @@ static void bam_free_chan(struct dma_chan *chan)
 		goto err;
 	}
 
-	scoped_guard(spinlock_irqsave, &bchan->vc.lock)
-		bam_reset_channel(bchan);
+	if (!bdev->h918_ipa || bchan->initialized) {
+		scoped_guard(spinlock_irqsave, &bchan->vc.lock)
+			bam_reset_channel(bchan);
+
+		/* Clear only this pipe's EE mask, never the whole EE. */
+		scoped_guard(spinlock_irqsave, &bdev->irq_mask_lock) {
+			val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+			val &= ~BIT(bchan->id);
+			writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+		}
+		writel_relaxed(0, bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
+	}
 
 	dma_free_wc(bdev->dev, BAM_DESC_FIFO_SIZE, bchan->fifo_virt,
 		    bchan->fifo_phys);
 	bchan->fifo_virt = NULL;
-
-	/* mask irq for pipe/channel */
-	val = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
-	val &= ~BIT(bchan->id);
-	writel_relaxed(val, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
-
-	/* disable irq */
-	writel_relaxed(0, bam_addr(bdev, bchan->id, BAM_P_IRQ_EN));
 
 	if (--bdev->active_channels == 0 && bdev->powered_remotely) {
 		/* s/w reset bam */
@@ -689,6 +728,22 @@ static struct dma_async_tx_descriptor *bam_prep_slave_sg(struct dma_chan *chan,
 		return NULL;
 	}
 
+	/* For immediate commands, sg_dma_len is the hardware opcode, not the
+	 * payload size. The IPA client owns the separately allocated payload.
+	 */
+	if (bdev->h918_ipa && (flags & DMA_PREP_IMM_CMD)) {
+		if (bchan->id != H918_IPA_CMD_PIPE || direction != DMA_MEM_TO_DEV ||
+		    (flags & DMA_PREP_CMD) || !sg_len)
+			return NULL;
+		for_each_sg(sgl, sg, sg_len, i)
+			if (!sg_dma_len(sg) || sg_dma_len(sg) > 20 ||
+			    upper_32_bits(sg_dma_address(sg)))
+				return NULL;
+	}
+	if (bdev->h918_ipa &&
+	    ((bchan->id == 2 || bchan->id == 5) != (direction == DMA_DEV_TO_MEM)))
+		return NULL;
+
 	/* allocate enough room to accommodate the number of entries */
 	num_alloc = sg_nents_for_dma(sgl, sg_len, BAM_FIFO_SIZE);
 	async_desc = kzalloc_flex(*async_desc, desc, num_alloc, GFP_NOWAIT);
@@ -714,6 +769,8 @@ static struct dma_async_tx_descriptor *bam_prep_slave_sg(struct dma_chan *chan,
 		do {
 			if (flags & DMA_PREP_CMD)
 				desc->flags |= cpu_to_le16(DESC_FLAG_CMD);
+			else if (flags & DMA_PREP_IMM_CMD)
+				desc->flags |= cpu_to_le16(DESC_FLAG_IMM);
 
 			desc->addr = cpu_to_le32(sg_dma_address(sg) +
 						 curr_offset);
@@ -834,6 +891,37 @@ static int bam_resume(struct dma_chan *chan)
 	return 0;
 }
 
+/*
+ * IPA v2.x RX completion reports the received length in the hardware FIFO
+ * descriptor, rather than in the original software descriptor.  Account for
+ * each completed chunk before advancing the ring head.  TX is unchanged.
+ */
+static void bam_account_rx(struct bam_chan *bchan,
+			   struct bam_async_desc *async_desc)
+{
+	struct bam_desc_hw *fifo = PTR_ALIGN(bchan->fifo_virt,
+					    sizeof(struct bam_desc_hw));
+	unsigned int i;
+
+	if (async_desc->dir != DMA_DEV_TO_MEM)
+		return;
+
+	for (i = 0; i < async_desc->xfer_len; i++) {
+		u16 requested = le16_to_cpu(async_desc->curr_desc[i].size);
+		u16 received = le16_to_cpu(READ_ONCE(
+			fifo[(bchan->head + i) % MAX_DESCRIPTORS].size));
+
+		if (received > requested) {
+			async_desc->vd.tx_result.result = DMA_TRANS_READ_FAILED;
+			continue;
+		}
+		async_desc->rx_transferred += received;
+	}
+
+	async_desc->vd.tx_result.residue =
+		async_desc->length - async_desc->rx_transferred;
+}
+
 /**
  * process_channel_irqs - processes the channel interrupts
  * @bdev: bam controller
@@ -847,6 +935,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
 	struct bam_async_desc *async_desc, *tmp;
 
 	srcs = readl_relaxed(bam_addr(bdev, 0, BAM_IRQ_SRCS_EE));
+	if (bdev->h918_ipa)
+		srcs &= H918_IPA_PIPES;
 
 	/* return early if no pipe/channel interrupts are present */
 	if (!(srcs & P_IRQ))
@@ -857,6 +947,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
 
 		if (!(srcs & BIT(i)))
 			continue;
+		if (bdev->h918_ipa && !READ_ONCE(bchan->initialized))
+			continue;
 
 		/* clear pipe irq */
 		pipe_stts = readl_relaxed(bam_addr(bdev, i, BAM_P_IRQ_STTS));
@@ -865,7 +957,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
 
 		guard(spinlock_irqsave)(&bchan->vc.lock);
 
-		offset = readl_relaxed(bam_addr(bdev, i, BAM_P_SW_OFSTS)) &
+		/* Order FIFO writeback reads after the completion offset. */
+		offset = readl(bam_addr(bdev, i, BAM_P_SW_OFSTS)) &
 				       P_SW_OFSTS_MASK;
 		offset /= sizeof(struct bam_desc_hw);
 
@@ -880,6 +973,11 @@ static u32 process_channel_irqs(struct bam_device *bdev)
 			/* Not enough data to read */
 			if (avail < async_desc->xfer_len)
 				break;
+
+			if (bdev->h918_ipa && (pipe_stts & (P_ERR_EN | BIT(7))))
+				async_desc->vd.tx_result.result =
+					DMA_TRANS_ABORTED;
+			bam_account_rx(bchan, async_desc);
 
 			/* manage FIFO */
 			bchan->head += async_desc->xfer_len;
@@ -921,6 +1019,8 @@ static irqreturn_t bam_dma_irq(int irq, void *data)
 	int ret;
 
 	srcs |= process_channel_irqs(bdev);
+	if (bdev->h918_ipa && !srcs)
+		return IRQ_NONE;
 
 	/* kick off tasklet to start next dma transfer */
 	if (srcs & P_IRQ)
@@ -1184,7 +1284,8 @@ static struct dma_chan *bam_dma_xlate(struct of_phandle_args *dma_spec,
 		return NULL;
 
 	request = dma_spec->args[0];
-	if (request >= bdev->num_channels)
+	if (request >= bdev->num_channels ||
+	    (bdev->h918_ipa && !(BIT(request) & H918_IPA_PIPES)))
 		return NULL;
 
 	return dma_get_slave_channel(&(bdev->channels[request].vc.chan));
@@ -1215,6 +1316,24 @@ static int bam_init(struct bam_device *bdev)
 		bdev->num_channels = val & BAM_NUM_PIPES_MASK;
 	}
 
+	if (bdev->h918_ipa) {
+		u32 attr = readl(bdev->regs + H918_BAM_EE0_ATTR);
+		u32 ctrl = readl(bam_addr(bdev, 0, BAM_CTRL));
+		u32 rev = readl(bam_addr(bdev, 0, BAM_REVISION));
+		u32 irqmask = readl(bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
+
+		if (!bdev->controlled_remotely || bdev->powered_remotely ||
+		    bdev->ee || bdev->num_channels != 20 || bdev->num_ees != 4 ||
+		    (rev & 0xff) != 0x27 || !(ctrl & BAM_EN) ||
+		    (attr & (BIT(31) | H918_IPA_PIPES)) != (BIT(31) | H918_IPA_PIPES) ||
+		    irqmask) {
+			dev_err(bdev->dev, "IPA04: unexpected or busy remote BAM: rev=%#x ctrl=%#x attr=%#x mask=%#x\n",
+				rev, ctrl, attr, irqmask);
+			return -EBUSY;
+		}
+		dev_info(bdev->dev, "IPA04: remote BAM registered; AP pipes 2-5 only\n");
+	}
+
 	/* Reset BAM now if fully controlled locally */
 	if (!bdev->controlled_remotely && !bdev->powered_remotely)
 		bam_reset(bdev);
@@ -1236,12 +1355,18 @@ static void bam_channel_init(struct bam_device *bdev, struct bam_chan *bchan,
 static const struct of_device_id bam_of_match[] = {
 	{ .compatible = "qcom,bam-v1.3.0", .data = &bam_v1_3_reg_info },
 	{ .compatible = "qcom,bam-v1.4.0", .data = &bam_v1_4_reg_info },
+	{ .compatible = "lge,h918-ipa-bam", .data = &bam_v1_7_reg_info },
 	{ .compatible = "qcom,bam-v1.7.0", .data = &bam_v1_7_reg_info },
 	{ .compatible = "qcom,bam-v2.0.0", .data = &bam_v2_0_reg_info },
 	{}
 };
 
 MODULE_DEVICE_TABLE(of, bam_of_match);
+
+static void bam_dma_synchronize(struct dma_chan *chan)
+{
+	vchan_synchronize(&to_bam_chan(chan)->vc);
+}
 
 static int bam_dma_probe(struct platform_device *pdev)
 {
@@ -1254,6 +1379,14 @@ static int bam_dma_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	bdev->dev = &pdev->dev;
+	spin_lock_init(&bdev->irq_mask_lock);
+	bdev->h918_ipa = of_device_is_compatible(pdev->dev.of_node,
+						 "lge,h918-ipa-bam");
+	if (bdev->h918_ipa) {
+		ret = dma_set_mask_and_coherent(bdev->dev, DMA_BIT_MASK(32));
+		if (ret)
+			return ret;
+	}
 
 	match = of_match_node(bam_of_match, pdev->dev.of_node);
 	if (!match) {
@@ -1289,6 +1422,8 @@ static int bam_dma_probe(struct platform_device *pdev)
 
 	if (IS_ERR(bdev->bamclk))
 		return PTR_ERR(bdev->bamclk);
+	if (bdev->h918_ipa && (!bdev->bamclk || clk_get_rate(bdev->bamclk) != 200000000))
+		return dev_err_probe(bdev->dev, -EINVAL, "IPA04: consumer must vote 200 MHz first\n");
 
 	if (!bdev->bamclk) {
 		ret = of_property_read_u32(pdev->dev.of_node, "num-channels",
@@ -1346,6 +1481,8 @@ static int bam_dma_probe(struct platform_device *pdev)
 	/* set capabilities */
 	dma_cap_zero(bdev->common.cap_mask);
 	dma_cap_set(DMA_SLAVE, bdev->common.cap_mask);
+	if (bdev->h918_ipa)
+		dma_cap_set(DMA_PRIVATE, bdev->common.cap_mask);
 
 	/* initialize dmaengine apis */
 	bdev->common.directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
@@ -1359,6 +1496,8 @@ static int bam_dma_probe(struct platform_device *pdev)
 	bdev->common.device_pause = bam_pause;
 	bdev->common.device_resume = bam_resume;
 	bdev->common.device_terminate_all = bam_dma_terminate_all;
+	if (bdev->h918_ipa)
+		bdev->common.device_synchronize = bam_dma_synchronize;
 	bdev->common.device_issue_pending = bam_issue_pending;
 	bdev->common.device_tx_status = bam_tx_status;
 	bdev->common.dev = bdev->dev;
@@ -1410,7 +1549,8 @@ static void bam_dma_remove(struct platform_device *pdev)
 	dma_async_device_unregister(&bdev->common);
 
 	/* mask all interrupts for this execution environment */
-	writel_relaxed(0, bam_addr(bdev, 0,  BAM_IRQ_SRCS_MSK_EE));
+	if (!bdev->h918_ipa)
+		writel_relaxed(0, bam_addr(bdev, 0, BAM_IRQ_SRCS_MSK_EE));
 
 	free_irq(bdev->irq, bdev);
 
@@ -1428,7 +1568,13 @@ static void bam_dma_remove(struct platform_device *pdev)
 
 	tasklet_kill(&bdev->task);
 
-	clk_disable_unprepare(bdev->bamclk);
+	/* The IPA child has already disabled its clock in force_suspend();
+	 * do not drop the parent's still-active enable reference.
+	 */
+	if (bdev->h918_ipa)
+		clk_unprepare(bdev->bamclk);
+	else
+		clk_disable_unprepare(bdev->bamclk);
 }
 
 static int __maybe_unused bam_dma_runtime_suspend(struct device *dev)

@@ -20,6 +20,10 @@
 #include "pmi8996.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,wcd9335.h>
 
 / {
 	model = "LG Electronics LG V20 (H918)";
@@ -29,6 +33,49 @@
 	qcom,msm-id = <0xf6 0x30001>;
 	qcom,pmic-id = <0x20009 0x10013 0x0 0x0>;
 	qcom,board-id = <0xc08 0x0>;
+};
+
+/* POWER01: use existing bootloader FG profile and observe SMBCHG only. */
+&spmi_bus {
+	pmic@2 {
+		/* PMI8996 USBIN VADC: OEM channel 0, 1:20 divider. */
+		h918_usbin_vadc: adc@3100 {
+			compatible = "qcom,spmi-vadc";
+			reg = <0x3100>;
+			interrupts = <0x2 0x31 0x0 IRQ_TYPE_EDGE_RISING>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			#io-channel-cells = <1>;
+
+			channel@0 {
+				reg = <VADC_USBIN>;
+				qcom,pre-scaling = <1 20>;
+				label = "usbin";
+			};
+			channel@9 {
+				reg = <VADC_REF_625MV>;
+			};
+			channel@a {
+				reg = <VADC_REF_1250MV>;
+			};
+			channel@e {
+				reg = <VADC_GND_REF>;
+			};
+			channel@f {
+				reg = <VADC_VDD_VADC>;
+			};
+		};
+
+		h918_power: power-supply@4000 {
+			compatible = "lge,h918-pmi8996-power";
+			reg = <0x4000>, <0x4100>, <0x4400>,
+			      <0x1000>, <0x1200>, <0x1300>, <0x1400>, <0x1600>;
+			reg-names = "soc", "batt", "memif", "chgr", "bat-if",
+				    "usb", "dc", "misc";
+			io-channels = <&h918_usbin_vadc VADC_USBIN>;
+			io-channel-names = "usbin";
+		};
+	};
 };
 
 /*
@@ -250,7 +297,8 @@
 };
 
 &usb3_dwc3 {
-	dr_mode = "peripheral";
+	dr_mode = "otg";
+	extcon = <&h918_anx>;
 	phys = <&hsusb_phy1>, <&usb3phy>;
 	phy-names = "usb2-phy", "usb3-phy";
 	maximum-speed = "super-speed";
@@ -671,15 +719,200 @@
     status = "okay";
 };
 
-/* AUDIO01A: SLIMbus controller infrastructure */
-&slim_msm {
-    status = "okay";
+/*
+ * AUDIO01: WCD9335 Tasha, using the native APQ8096 ASoC machine.
+ * OEM Elsa: PM8994 S4, GPIO15 MCLK, TLMM64 reset, TLMM54 IRQ.
+ * SLIMbus topology follows the existing MSM8996 mainline reference.
+ * WSA881x and ES9218 are deliberately not enabled in this stage.
+ */
+/ {
+	h918_codec_mclk: codec-mclk {
+		compatible = "gpio-gate-clock";
+		#clock-cells = <0>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+		enable-gpios = <&pm8994_gpios 15 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&h918_codec_mclk_default>;
+	};
+};
 
-    slim@1 {
-        reg = <1>;
-        #address-cells = <2>;
-        #size-cells = <0>;
-    };
+&pm8994_gpios {
+	h918_codec_mclk_default: codec-mclk-state {
+		pins = "gpio15";
+		function = PMIC_GPIO_FUNC_FUNC1;
+		bias-disable;
+		power-source = <PM8994_GPIO_S4>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};
+
+&slim_msm {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		h918_tasha_ifd: interface@0,0 {
+			compatible = "slim217,1a0";
+			reg = <0 0>;
+		};
+
+		h918_wcd9335: codec@1,0 {
+			compatible = "slim217,1a0";
+			reg = <1 0>;
+			#sound-dai-cells = <1>;
+
+			clock-names = "mclk", "slimbus";
+			clocks = <&h918_codec_mclk>, <&rpmcc RPM_SMD_BB_CLK1>;
+			interrupt-parent = <&tlmm>;
+			interrupts = <54 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "intr1";
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&cdc_reset_active &wcd_intr_default>;
+			reset-gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
+			slim-ifc-dev = <&h918_tasha_ifd>;
+
+			vdd-buck-supply = <&vreg_s4a_1p8>;
+			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+			vdd-tx-supply = <&vreg_s4a_1p8>;
+			vdd-rx-supply = <&vreg_s4a_1p8>;
+			vdd-io-supply = <&vreg_s4a_1p8>;
+
+			/* The codec supplies the clock and nested IRQ to its SWR master. */
+			#clock-cells = <0>;
+
+			h918_swr: soundwire {
+				compatible = "qcom,wcd9335-soundwire";
+				#address-cells = <2>;
+				#size-cells = <0>;
+				#sound-dai-cells = <1>;
+				interrupt-parent = <&h918_wcd9335>;
+				interrupts = <20>;
+				clocks = <&h918_wcd9335>;
+				clock-names = "iface";
+
+				/* OEM port timings; AUDIO06 uses DAC port 1 only. */
+				qcom,dout-ports = <4>;
+				qcom,din-ports = <0>;
+				qcom,ports-sinterval-low = /bits/ 8 <7 31 63 15>;
+				qcom,ports-offset1 = /bits/ 8 <1 2 12 7>;
+				qcom,ports-offset2 = /bits/ 8 <0 0 31 0>;
+
+				/* Hardware ID verified on AUDIO04/05. */
+				h918_wsa: speaker@0,3 {
+					compatible = "sdw10217211000";
+					reg = <0 3>;
+					#sound-dai-cells = <0>;
+					#thermal-sensor-cells = <0>;
+					powerdown-gpios = <&pmi8994_gpios 3 GPIO_ACTIVE_LOW>;
+				};
+			};
+		};
+	};
+};
+
+&q6asmdai {
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+};
+
+&sound {
+	compatible = "qcom,apq8096-sndcard";
+	model = "LG-H918";
+	aux-devs = <&h918_wsa>;
+	pin-switches = "Internal Speaker", "HiFi Headphones",
+		       "Bypass Headphones";
+	/* Physical microphone endpoints complete the DAPM signal paths. */
+	widgets = "Microphone", "Internal Mic 1",
+		  "Microphone", "Internal Mic 2",
+		  "Microphone", "Internal Mic 3",
+		  "Speaker", "Internal Speaker",
+		  "Headphone", "HiFi Headphones",
+		  "Headphone", "Bypass Headphones";
+
+	/* Elsa microphone supplies, gated by the active capture path. */
+	audio-routing = "RX_BIAS", "MCLK",
+			"WSA Input", "SPK1 OUT",
+			"Internal Speaker", "WSA Speaker",
+			"HiFi Headphones", "ES9218 HPOUT",
+			"ES9218 AUXL", "HPHL",
+			"ES9218 AUXR", "HPHR",
+			"Bypass Headphones", "ES9218 LPB OUT",
+			"DMIC0", "Internal Mic 1",
+			"DMIC2", "Internal Mic 2",
+			"DMIC4", "Internal Mic 3",
+			"DMIC0", "MIC BIAS1",
+			"DMIC2", "MIC BIAS3",
+			"DMIC4", "MIC BIAS4",
+			"AMIC2", "MIC BIAS2",
+			"MIC BIAS1", "MCLK",
+			"MIC BIAS2", "MCLK",
+			"MIC BIAS3", "MCLK",
+			"MIC BIAS4", "MCLK";
+
+	mm1-dai-link {
+		link-name = "MultiMedia1";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	mm2-dai-link {
+		link-name = "MultiMedia2";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	slim-dai-link {
+		link-name = "SLIM Playback";
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_6_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&h918_wcd9335 AIF4_PB>;
+		};
+	};
+
+	/* Match the original LG SLIM_0_RX -> tasha_mix_rx1 backend. */
+	speaker-dai-link {
+		link-name = "H918 Speaker Playback";
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_0_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&h918_wcd9335 AIF_MIX1_PB>;
+		};
+	};
+
+	slimcap-dai-link {
+		link-name = "SLIM Capture";
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_0_TX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&h918_wcd9335 AIF1_CAP>;
+		};
+	};
 };
 
 /* GPU01A: OEM ZAP firmware */
@@ -743,4 +976,158 @@
         opp-avg-kBps = <1094000>;
         opp-peak-kBps = <4376000>;
     };
+};
+
+/* IPA04: IPA core and remote-owned BAM have disjoint MMIO resources.
+ * The non-simple-bus IPA node's BAM child is populated by the IPA driver
+ * only while its validated clock and interconnect votes are held.
+ */
+&soc {
+	ipa_diag: ipa@6c0000 {
+		compatible = "lge,h918-ipa-diagnostic";
+		reg = <0x006c0000 0xeffc>;
+		clocks = <&rpmcc RPM_SMD_IPA_CLK>;
+		clock-names = "core";
+		lge,mpss = <&mss_pil>;
+		interconnects = <&a2noc MASTER_IPA &bimc SLAVE_EBI_CH0>,
+				<&a2noc MASTER_IPA &snoc SLAVE_IMEM>;
+		interconnect-names = "memory", "imem";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		ipa_bam: dma-controller@684000 {
+			compatible = "lge,h918-ipa-bam", "qcom,bam-v1.7.0";
+			reg = <0x00684000 0x26934>;
+			interrupts = <GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&rpmcc RPM_SMD_IPA_CLK>;
+			clock-names = "bam_clk";
+			#dma-cells = <1>;
+			qcom,ee = <0>;
+			qcom,controlled-remotely;
+		};
+
+		dma-endpoints {
+			dmas = <&ipa_bam 2>, <&ipa_bam 3>,
+			       <&ipa_bam 4>, <&ipa_bam 5>;
+			dma-names = "lan-rx", "cmd-tx", "wan-tx", "wan-rx";
+		};
+	};
+};
+
+/* AUDIO13: LG Elsa ESS DAC, secondary MI2S SD1. */
+&blsp1_i2c6 {
+	status = "okay";
+	h918_es9218: codec@48 {
+		compatible = "ess,es9218-h918";
+		reg = <0x48>;
+		#sound-dai-cells = <0>;
+		power-gpios = <&pm8994_gpios 11 GPIO_ACTIVE_HIGH>;
+		hph-switch-gpios = <&pm8994_gpios 10 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pmi8994_gpios 2 GPIO_ACTIVE_LOW>;
+	};
+};
+
+&tlmm {
+	h918_ess_i2s: ess-i2s-state {
+		pins = "gpio80", "gpio81", "gpio83";
+		function = "sec_mi2s";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
+
+&q6afedai {
+	dai@12 {
+		reg = <SECONDARY_MI2S_RX>;
+		qcom,sd-lines = <1>;
+	};
+};
+
+&sound {
+	pinctrl-names = "default";
+	pinctrl-0 = <&h918_ess_i2s>;
+	ess-dai-link {
+		link-name = "H918 ESS Headphone Playback";
+		cpu {
+			sound-dai = <&q6afedai SECONDARY_MI2S_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&h918_es9218>;
+		};
+	};
+};
+
+/* USBC02: opt-in ANX7688 identification; no VBUS or role control. */
+
+&rpm_requests {
+	regulators {
+		h918_anx_avdd33: l22 {
+			regulator-name = "h918_anx_avdd33";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+		};
+		h918_anx_avdd10: l27 {
+			regulator-name = "h918_anx_avdd10";
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1000000>;
+		};
+	};
+};
+
+&tlmm {
+	h918_anx_cdet: h918-anx-cdet-state {
+		pins = "gpio131";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-bus-hold;
+	};
+	h918_anx_alert: h918-anx-alert-state {
+		pins = "gpio46";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+	h918_anx_outputs: h918-anx-output-state {
+		pins = "gpio16", "gpio130";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&blsp1_i2c6 {
+	h918_anx: usb-c-controller@28 {
+		compatible = "lge,h918-anx7688-diagnostic";
+		vbus-supply = <&h918_otg_vbus>;
+		vconn-gpios = <&pm8994_gpios 1 GPIO_ACTIVE_HIGH>;
+		reg = <0x28>;
+		avdd10-supply = <&h918_anx_avdd10>;
+		avdd33-supply = <&h918_anx_avdd33>;
+		enable-gpios = <&tlmm 130 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 16 GPIO_ACTIVE_LOW>;
+		cable-detect-gpios = <&tlmm 131 GPIO_ACTIVE_HIGH>;
+		alert-gpios = <&tlmm 46 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&h918_anx_cdet &h918_anx_alert &h918_anx_outputs>;
+	};
+};
+
+/* USBC04: both DWC3 legacy glue and its core consume the same extcon. */
+&usb3 {
+	extcon = <&h918_anx>;
+};
+
+&h918_power {
+	interrupt-parent = <&spmi_bus>;
+	interrupts = <2 0x13 3 1>, <2 0x13 4 1>;
+	interrupt-names = "otg-fail", "otg-oc";
+	h918_otg_vbus: otg-vbus {
+		regulator-name = "h918-otg-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+	};
 };

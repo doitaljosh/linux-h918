@@ -345,8 +345,18 @@ static int clk_smd_rpm_set_rate(struct clk_hw *hw, unsigned long rate,
 
 	guard(mutex)(&rpm_smd_clk_lock);
 
-	if (!r->enabled)
+	if (!r->enabled) {
+		/*
+		 * IPA consumers set the rate before preparing the clock.
+		 * Cache that request for prepare(), without sending an RPM
+		 * vote while disabled. Keep other RPM resources unchanged
+		 * during H918 IPA bring-up.
+		 */
+		if (r->rpm_res_type == QCOM_SMD_RPM_IPA_CLK &&
+		    r->rpm_clk_id == 0)
+			r->rate = rate;
 		return 0;
+	}
 
 	to_active_sleep(r, rate, &this_rate, &this_sleep_rate);
 

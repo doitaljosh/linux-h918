@@ -27,6 +27,7 @@
 #define to_smd_subdev(d) container_of(d, struct qcom_rproc_subdev, subdev)
 #define to_ssr_subdev(d) container_of(d, struct qcom_rproc_ssr, subdev)
 #define to_pdm_subdev(d) container_of(d, struct qcom_rproc_pdm, subdev)
+#define to_sns_reg_subdev(d) container_of(d, struct qcom_rproc_sns_reg, subdev)
 
 #define MAX_REGION_NAME_LENGTH  16
 #define SBL_MINIDUMP_SMEM_ID	602
@@ -84,6 +85,7 @@ struct minidump_global_toc {
 
 struct qcom_ssr_subsystem {
 	const char *name;
+	enum qcom_ssr_notify_type last_status;
 	struct srcu_notifier_head notifier_list;
 	struct list_head list;
 };
@@ -395,6 +397,7 @@ static struct qcom_ssr_subsystem *qcom_ssr_get_subsys(const char *name)
 		goto out;
 	}
 	info->name = kstrdup_const(name, GFP_KERNEL);
+	info->last_status = QCOM_SSR_STATUS_UNKNOWN;
 	srcu_init_notifier_head(&info->notifier_list);
 
 	/* Add to global notification list */
@@ -447,6 +450,16 @@ int qcom_unregister_ssr_notifier(void *notify, struct notifier_block *nb)
 }
 EXPORT_SYMBOL_GPL(qcom_unregister_ssr_notifier);
 
+enum qcom_ssr_notify_type qcom_ssr_last_status(const char *name)
+{
+	struct qcom_ssr_subsystem *info = qcom_ssr_get_subsys(name);
+
+	if (IS_ERR(info))
+		return QCOM_SSR_STATUS_UNKNOWN;
+	return READ_ONCE(info->last_status);
+}
+EXPORT_SYMBOL_GPL(qcom_ssr_last_status);
+
 static int ssr_notify_prepare(struct rproc_subdev *subdev)
 {
 	struct qcom_rproc_ssr *ssr = to_ssr_subdev(subdev);
@@ -455,6 +468,7 @@ static int ssr_notify_prepare(struct rproc_subdev *subdev)
 		.crashed = false,
 	};
 
+	WRITE_ONCE(ssr->info->last_status, QCOM_SSR_BEFORE_POWERUP);
 	srcu_notifier_call_chain(&ssr->info->notifier_list,
 				 QCOM_SSR_BEFORE_POWERUP, &data);
 	return 0;
@@ -468,6 +482,7 @@ static int ssr_notify_start(struct rproc_subdev *subdev)
 		.crashed = false,
 	};
 
+	WRITE_ONCE(ssr->info->last_status, QCOM_SSR_AFTER_POWERUP);
 	srcu_notifier_call_chain(&ssr->info->notifier_list,
 				 QCOM_SSR_AFTER_POWERUP, &data);
 	return 0;
@@ -481,6 +496,7 @@ static void ssr_notify_stop(struct rproc_subdev *subdev, bool crashed)
 		.crashed = crashed,
 	};
 
+	WRITE_ONCE(ssr->info->last_status, QCOM_SSR_BEFORE_SHUTDOWN);
 	srcu_notifier_call_chain(&ssr->info->notifier_list,
 				 QCOM_SSR_BEFORE_SHUTDOWN, &data);
 }
@@ -493,6 +509,7 @@ static void ssr_notify_unprepare(struct rproc_subdev *subdev)
 		.crashed = false,
 	};
 
+	WRITE_ONCE(ssr->info->last_status, QCOM_SSR_AFTER_SHUTDOWN);
 	srcu_notifier_call_chain(&ssr->info->notifier_list,
 				 QCOM_SSR_AFTER_SHUTDOWN, &data);
 }
@@ -624,6 +641,84 @@ void qcom_remove_pdm_subdev(struct rproc *rproc, struct qcom_rproc_pdm *pdm)
 	rproc_remove_subdev(rproc, &pdm->subdev);
 }
 EXPORT_SYMBOL_GPL(qcom_remove_pdm_subdev);
+
+static int sns_reg_notify_prepare(struct rproc_subdev *subdev)
+{
+	struct qcom_rproc_sns_reg *sns_reg = to_sns_reg_subdev(subdev);
+	struct auxiliary_device *adev;
+	int ret;
+
+	adev = kzalloc_obj(*adev);
+	if (!adev)
+		return -ENOMEM;
+
+	adev->dev.parent = sns_reg->dev;
+	adev->dev.release = pdm_dev_release;
+	adev->name = "sns-reg";
+	adev->id = sns_reg->index;
+
+	ret = auxiliary_device_init(adev);
+	if (ret) {
+		kfree(adev);
+		return ret;
+	}
+
+	ret = auxiliary_device_add(adev);
+	if (ret) {
+		auxiliary_device_uninit(adev);
+		return ret;
+	}
+
+	sns_reg->adev = adev;
+
+	return 0;
+}
+
+
+static void sns_reg_notify_unprepare(struct rproc_subdev *subdev)
+{
+	struct qcom_rproc_sns_reg *sns_reg = to_sns_reg_subdev(subdev);
+
+	if (!sns_reg->adev)
+		return;
+
+	auxiliary_device_delete(sns_reg->adev);
+	auxiliary_device_uninit(sns_reg->adev);
+	sns_reg->adev = NULL;
+}
+
+/**
+ * qcom_add_sns_reg_subdev() - register Sensor Registry subdevice
+ * @rproc:	rproc handle
+ * @sns_reg:	PDM subdevice handle
+ *
+ * Register @sns_reg so that Sensor Registry service is started when the
+ * DSP is started too.
+ */
+void qcom_add_sns_reg_subdev(struct rproc *rproc, struct qcom_rproc_sns_reg *sns_reg)
+{
+	sns_reg->dev = &rproc->dev;
+	sns_reg->index = rproc->index;
+
+	sns_reg->subdev.prepare = sns_reg_notify_prepare;
+	sns_reg->subdev.unprepare = sns_reg_notify_unprepare;
+
+	rproc_add_subdev(rproc, &sns_reg->subdev);
+}
+EXPORT_SYMBOL_GPL(qcom_add_sns_reg_subdev);
+
+/**
+ * qcom_remove_sns_reg_subdev() - remove Sensor Registry subdevice
+ * @rproc:	rproc handle
+ * @sns_reg:	PDM subdevice handle
+ *
+ * Remove the Sensor Registry subdevice.
+ */
+void qcom_remove_sns_reg_subdev(struct rproc *rproc, struct qcom_rproc_sns_reg *sns_reg)
+{
+	rproc_remove_subdev(rproc, &sns_reg->subdev);
+}
+EXPORT_SYMBOL_GPL(qcom_remove_sns_reg_subdev);
 
 MODULE_DESCRIPTION("Qualcomm Remoteproc helper driver");
 MODULE_LICENSE("GPL v2");

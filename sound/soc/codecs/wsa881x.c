@@ -5,6 +5,7 @@
 #include <linux/bitops.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/pm_runtime.h>
@@ -673,57 +674,134 @@ struct wsa881x_priv {
 	struct gpio_desc *sd_n;
 	int active_ports;
 	bool hw_init;
+	bool tasha_failed;
+	struct sdw_stream_runtime *tasha_stream;
 	bool port_prepared[WSA881X_MAX_SWR_PORTS];
 	bool port_enable[WSA881X_MAX_SWR_PORTS];
 };
 
-static void wsa881x_init(struct wsa881x_priv *wsa881x)
+static int wsa881x_init(struct wsa881x_priv *wsa881x)
 {
 	struct regmap *rm = wsa881x->regmap;
 	unsigned int val = 0;
+	int ret;
 
 	if (wsa881x->hw_init)
-		return;
+		return 0;
 
-	regmap_register_patch(wsa881x->regmap, wsa881x_rev_2_0,
-			      ARRAY_SIZE(wsa881x_rev_2_0));
+	if (of_device_is_compatible(wsa881x->slave->bus->dev->of_node,
+				    "qcom,wcd9335-soundwire")) {
+		ret = regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0);
+		if (ret < 0)
+			return ret;
+		ret = regmap_multi_reg_write(rm, wsa881x_rev_2_0,
+					     ARRAY_SIZE(wsa881x_rev_2_0));
+	} else {
+		ret = regmap_register_patch(rm, wsa881x_rev_2_0,
+					    ARRAY_SIZE(wsa881x_rev_2_0));
+	}
+	if (ret < 0)
+		return ret;
 
 	/* Enable software reset output from soundwire slave */
-	regmap_update_bits(rm, WSA881X_SWR_RESET_EN, 0x07, 0x07);
+	ret = regmap_update_bits(rm, WSA881X_SWR_RESET_EN, 0x07, 0x07);
+	if (ret < 0)
+		return ret;
 
 	/* Bring out of analog reset */
-	regmap_update_bits(rm, WSA881X_CDC_RST_CTL, 0x02, 0x02);
+	ret = regmap_update_bits(rm, WSA881X_CDC_RST_CTL, 0x02, 0x02);
+	if (ret < 0)
+		return ret;
 
 	/* Bring out of digital reset */
-	regmap_update_bits(rm, WSA881X_CDC_RST_CTL, 0x01, 0x01);
-	regmap_update_bits(rm, WSA881X_CLOCK_CONFIG, 0x10, 0x10);
-	regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, 0x02, 0x02);
-	regmap_update_bits(rm, WSA881X_SPKR_MISC_CTL1, 0xC0, 0x80);
-	regmap_update_bits(rm, WSA881X_SPKR_MISC_CTL1, 0x06, 0x06);
-	regmap_update_bits(rm, WSA881X_SPKR_BIAS_INT, 0xFF, 0x00);
-	regmap_update_bits(rm, WSA881X_SPKR_PA_INT, 0xF0, 0x40);
-	regmap_update_bits(rm, WSA881X_SPKR_PA_INT, 0x0E, 0x0E);
-	regmap_update_bits(rm, WSA881X_BOOST_LOOP_STABILITY, 0x03, 0x03);
-	regmap_update_bits(rm, WSA881X_BOOST_MISC2_CTL, 0xFF, 0x14);
-	regmap_update_bits(rm, WSA881X_BOOST_START_CTL, 0x80, 0x80);
-	regmap_update_bits(rm, WSA881X_BOOST_START_CTL, 0x03, 0x00);
-	regmap_update_bits(rm, WSA881X_BOOST_SLOPE_COMP_ISENSE_FB, 0x0C, 0x04);
-	regmap_update_bits(rm, WSA881X_BOOST_SLOPE_COMP_ISENSE_FB, 0x03, 0x00);
+	ret = regmap_update_bits(rm, WSA881X_CDC_RST_CTL, 0x01, 0x01);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_CLOCK_CONFIG, 0x10, 0x10);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, 0x02, 0x02);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_MISC_CTL1, 0xC0, 0x80);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_MISC_CTL1, 0x06, 0x06);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_BIAS_INT, 0xFF, 0x00);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_PA_INT, 0xF0, 0x40);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_PA_INT, 0x0E, 0x0E);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_LOOP_STABILITY, 0x03, 0x03);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_MISC2_CTL, 0xFF, 0x14);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_START_CTL, 0x80, 0x80);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_START_CTL, 0x03, 0x00);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_SLOPE_COMP_ISENSE_FB, 0x0C, 0x04);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_SLOPE_COMP_ISENSE_FB, 0x03, 0x00);
+	if (ret < 0)
+		return ret;
 
-	regmap_read(rm, WSA881X_OTP_REG_0, &val);
-	if (val)
-		regmap_update_bits(rm, WSA881X_BOOST_PRESET_OUT1, 0xF0, 0x70);
+	ret = regmap_read(rm, WSA881X_OTP_REG_0, &val);
+	if (ret < 0)
+		return ret;
+	if (val) {
+		ret = regmap_update_bits(rm, WSA881X_BOOST_PRESET_OUT1, 0xF0, 0x70);
+		if (ret < 0)
+			return ret;
+	}
 
-	regmap_update_bits(rm, WSA881X_BOOST_PRESET_OUT2, 0xF0, 0x30);
-	regmap_update_bits(rm, WSA881X_SPKR_DRV_EN, 0x08, 0x08);
-	regmap_update_bits(rm, WSA881X_BOOST_CURRENT_LIMIT, 0x0F, 0x08);
-	regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, 0x30, 0x30);
-	regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, 0x0C, 0x00);
-	regmap_update_bits(rm, WSA881X_OTP_REG_28, 0x3F, 0x3A);
-	regmap_update_bits(rm, WSA881X_BONGO_RESRV_REG1, 0xFF, 0xB2);
-	regmap_update_bits(rm, WSA881X_BONGO_RESRV_REG2, 0xFF, 0x05);
+	ret = regmap_update_bits(rm, WSA881X_BOOST_PRESET_OUT2, 0xF0, 0x30);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_DRV_EN, 0x08, 0x08);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BOOST_CURRENT_LIMIT, 0x0F, 0x08);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, 0x30, 0x30);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, 0x0C, 0x00);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_OTP_REG_28, 0x3F, 0x3A);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BONGO_RESRV_REG1, 0xFF, 0xB2);
+	if (ret < 0)
+		return ret;
+	ret = regmap_update_bits(rm, WSA881X_BONGO_RESRV_REG2, 0xFF, 0x05);
+	if (ret < 0)
+		return ret;
 
+	if (of_device_is_compatible(wsa881x->slave->bus->dev->of_node,
+				    "qcom,wcd9335-soundwire")) {
+		ret = regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0);
+		if (ret < 0)
+			return ret;
+		ret = regmap_write_bits(rm, WSA881X_BOOST_EN_CTL, WSA881X_BOOST_EN_MASK, 0);
+		if (ret < 0)
+			return ret;
+	}
 	wsa881x->hw_init = true;
+	return 0;
 }
 
 static int wsa881x_component_probe(struct snd_soc_component *comp)
@@ -1062,16 +1140,349 @@ static const struct snd_soc_component_driver wsa881x_component_drv = {
 	.endianness = 1,
 };
 
+/* The Tasha master transports the codec interpolator's PDM output, not
+ * an independent host PCM. Manage its single DAC port with DAPM.
+ */
+static void wsa881x_tasha_fail(struct wsa881x_priv *wsa, int ret)
+{
+	wsa->tasha_failed = true;
+	dev_err(wsa->dev, "Tasha speaker fault %d; shutting amplifier down until reboot\n", ret);
+	gpiod_set_value_cansleep(wsa->sd_n, 1);
+}
+
+/* AUDIO12 smart boost: retain OEM voltage/current presets and OCP. */
+static int wsa881x_tasha_boost(struct wsa881x_priv *wsa, bool enable)
+{
+	int ret, val;
+
+	ret = regmap_write_bits(wsa->regmap, WSA881X_BOOST_EN_CTL,
+				WSA881X_BOOST_EN_MASK,
+				enable ? WSA881X_BOOST_EN : 0);
+	if (ret < 0)
+		return ret;
+	usleep_range(1500, 1510);
+	val = sdw_read(wsa->slave, WSA881X_BOOST_EN_CTL);
+	if (val < 0)
+		return val;
+	dev_info(wsa->dev, "Tasha AUDIO12 boost %s: reg=%#x\n",
+		 enable ? "on" : "off", val);
+	if (!!(val & WSA881X_BOOST_EN_MASK) != enable)
+		return -EIO;
+	return 0;
+}
+
+static int wsa881x_tasha_stop(struct wsa881x_priv *wsa)
+{
+	struct sdw_stream_runtime *stream = wsa->tasha_stream;
+	int ret = 0, err;
+
+	/* The PA is always disabled before removing the data stream. */
+	err = regmap_write_bits(wsa->regmap, WSA881X_SPKR_DRV_EN, 0x80, 0);
+	if (err < 0) {
+		ret = err;
+		wsa881x_tasha_fail(wsa, err);
+	}
+	if (!wsa->tasha_failed && wsa->hw_init &&
+	    (wsa->slave->status == SDW_SLAVE_ATTACHED ||
+	     wsa->slave->status == SDW_SLAVE_ALERT)) {
+		err = wsa881x_tasha_boost(wsa, false);
+		if (err < 0) {
+			if (!ret)
+				ret = err;
+			wsa881x_tasha_fail(wsa, err);
+		}
+	}
+	if (!stream)
+		return ret;
+	if (stream->state == SDW_STREAM_ENABLED) {
+		err = sdw_disable_stream(stream);
+		if (err && !ret)
+			ret = err;
+	}
+	if (stream->state == SDW_STREAM_DISABLED || stream->state == SDW_STREAM_PREPARED) {
+		err = sdw_deprepare_stream(stream);
+		if (err && !ret)
+			ret = err;
+	}
+	sdw_stream_remove_slave(wsa->slave, stream);
+	sdw_stream_remove_master(wsa->slave->bus, stream);
+	sdw_release_stream(stream);
+	wsa->tasha_stream = NULL;
+	if (ret)
+		wsa881x_tasha_fail(wsa, ret);
+	else
+		dev_info(wsa->dev, "Tasha PDM stopped\n");
+	return ret;
+}
+
+static int wsa881x_tasha_stream_event(struct snd_soc_dapm_widget *w,
+				      struct snd_kcontrol *kc, int event)
+{
+	struct wsa881x_priv *wsa = snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+	struct sdw_stream_config cfg = {
+		.frame_rate = 2400000, /* OEM DAC PDM bit rate */
+		.ch_count = 1, .bps = 1,
+		.direction = SDW_DATA_DIR_RX, .type = SDW_STREAM_PDM,
+	};
+	const struct sdw_port_config port = { .num = 1, .ch_mask = 1 };
+	struct sdw_stream_runtime *stream;
+	int ret;
+
+	if (event == SND_SOC_DAPM_POST_PMD)
+		return wsa881x_tasha_stop(wsa);
+	if (wsa->tasha_failed || !wsa->hw_init ||
+	    (wsa->slave->status != SDW_SLAVE_ATTACHED && wsa->slave->status != SDW_SLAVE_ALERT))
+		return -EIO;
+	if (wsa->tasha_stream)
+		return -EBUSY;
+	stream = sdw_alloc_stream("Tasha speaker DAC", SDW_STREAM_PDM);
+	if (!stream)
+		return -ENOMEM;
+	wsa->tasha_stream = stream;
+	ret = sdw_stream_add_slave(wsa->slave, &cfg, &port, 1, stream);
+	if (ret)
+		goto fail;
+	ret = sdw_stream_add_master(wsa->slave->bus, &cfg, &port, 1, stream);
+	if (ret)
+		goto fail;
+	ret = sdw_prepare_stream(stream);
+	if (ret)
+		goto fail;
+	ret = sdw_enable_stream(stream);
+	if (ret)
+		goto fail;
+	dev_info(wsa->dev, "Tasha PDM enabled: master port 1, slave port 1, 2400000 bit/s\n");
+	return 0;
+fail:
+	wsa881x_tasha_stop(wsa);
+	wsa881x_tasha_fail(wsa, ret);
+	return ret;
+}
+
+/* Match the downstream WSA881x bandgap sequence: bit 3 enables the
+ * reference, then bit 2 enables the second stage after 400 us.
+ */
+static int wsa881x_tasha_bandgap_event(struct snd_soc_dapm_widget *w,
+                                      struct snd_kcontrol *kc, int event)
+{
+	struct wsa881x_priv *wsa = snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+	struct regmap *rm = wsa->regmap;
+	int ret;
+
+	if (event == SND_SOC_DAPM_PRE_PMU) {
+		ret = regmap_write_bits(rm, WSA881X_TEMP_OP, BIT(3), BIT(3));
+		if (ret < 0)
+			goto fail;
+		usleep_range(400, 410);
+		ret = regmap_write_bits(rm, WSA881X_TEMP_OP, BIT(2), BIT(2));
+	} else {
+		ret = regmap_write_bits(rm, WSA881X_TEMP_OP, BIT(2), 0);
+		if (ret < 0)
+			goto fail;
+		ret = regmap_write_bits(rm, WSA881X_TEMP_OP, BIT(3), 0);
+	}
+	if (ret >= 0)
+		return 0;
+fail:
+	wsa881x_tasha_fail(wsa, ret);
+	return ret;
+}
+
+/* Read the active slave port directly, not the regmap cache. */
+static int wsa881x_tasha_check_port(struct wsa881x_priv *wsa)
+{
+	struct sdw_slave *slave = wsa->slave;
+	unsigned int bank = slave->bus->params.curr_bank;
+	unsigned int off = bank ? 0x10 : 0;
+	int en, si, offset;
+
+	/* Tasha uses broadcast SCP_FRAMECTRL writes for bank switching.
+	 * The master verifies its active bank separately. Unicast reads of
+	 * SCP_FRAMECTRL fail on the H918 WSA881x (AUDIO07), so validate the
+	 * implemented slave data-port registers instead.
+	 */
+	en = sdw_read(slave, SDW_DPN_CHANNELEN_B0(1) + off);
+	if (en < 0)
+		return en;
+	si = sdw_read(slave, SDW_DPN_SAMPLECTRL1_B0(1) + off);
+	if (si < 0)
+		return si;
+	offset = sdw_read(slave, SDW_DPN_OFFSETCTRL1_B0(1) + off);
+	if (offset < 0)
+		return offset;
+	dev_info(wsa->dev, "Tasha slave bank %u: en=%#x si=%#x offset=%#x\n",
+		 bank, en, si, offset);
+	if (en != 1 || si != 7 || offset != 1)
+		return -EIO;
+	return 0;
+}
+
+static void wsa881x_tasha_dump_pa(struct wsa881x_priv *wsa)
+{
+	static const unsigned int regs[] = {
+		WSA881X_CDC_DIG_CLK_CTL, WSA881X_CDC_ANA_CLK_CTL,
+		WSA881X_TEMP_OP, WSA881X_CDC_RX_CTL,
+		WSA881X_CDC_RST_CTL, WSA881X_CLOCK_CONFIG,
+		WSA881X_SDM_PDM9_LSB, WSA881X_SDM_PDM9_MSB,
+		WSA881X_SPKR_DAC_CTL, WSA881X_SPKR_DRV_EN,
+		WSA881X_SPKR_DRV_GAIN, WSA881X_SPKR_OCP_CTL,
+		WSA881X_BOOST_EN_CTL, WSA881X_SPKR_STATUS1,
+		WSA881X_SPKR_STATUS2, WSA881X_SPKR_STATUS3,
+		WSA881X_INTR_STATUS,
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = sdw_read(wsa->slave, regs[i]);
+		dev_info(wsa->dev, "Tasha PA reg %#06x = %#x\n", regs[i], ret);
+	}
+}
+
+static int wsa881x_tasha_pa_event(struct snd_soc_dapm_widget *w,
+				  struct snd_kcontrol *kc, int event)
+{
+	struct wsa881x_priv *wsa = snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+	struct regmap *rm = wsa->regmap;
+	int ret;
+
+	if (event == SND_SOC_DAPM_PRE_PMD) {
+		ret = regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0);
+		if (!ret)
+			ret = wsa881x_tasha_boost(wsa, false);
+		if (ret < 0)
+			wsa881x_tasha_fail(wsa, ret);
+		return ret;
+	}
+	if (wsa->tasha_failed || !wsa->hw_init || !wsa->tasha_stream ||
+	    wsa->tasha_stream->state != SDW_STREAM_ENABLED ||
+	    (wsa->slave->status != SDW_SLAVE_ATTACHED && wsa->slave->status != SDW_SLAVE_ALERT))
+		return -EIO;
+
+	ret = wsa881x_tasha_check_port(wsa);
+	if (ret < 0)
+		goto fail;
+
+	/* Enable OCP and retain register-controlled minimum PA gain.
+	 * Compander and VI feedback remain off pending calibration.
+	 */
+	ret = regmap_update_bits(rm, WSA881X_SPKR_OCP_CTL, WSA881X_SPKR_OCP_MASK, WSA881X_SPKR_OCP_EN);
+	if (ret < 0)
+		goto fail;
+	ret = regmap_write(rm, WSA881X_SPKR_MISC_CTL1, 0x87);
+	if (ret < 0)
+		goto fail;
+	ret = regmap_update_bits(rm, WSA881X_SPKR_DRV_GAIN, WSA881X_SPKR_PAG_GAIN_MASK | WSA881X_PA_GAIN_SEL_MASK,
+				 (G_0DB << 4) | WSA881X_PA_GAIN_SEL_REG);
+	if (ret < 0)
+		goto fail;
+	ret = wsa881x_tasha_boost(wsa, true);
+	if (ret < 0)
+		goto fail;
+	usleep_range(1000, 1100);
+	ret = regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0x80);
+	if (ret < 0)
+		goto fail;
+	{
+		unsigned int val;
+
+		ret = regcache_drop_region(rm, WSA881X_SPKR_DRV_EN, WSA881X_SPKR_DRV_EN);
+		if (ret < 0)
+			goto fail;
+		ret = regmap_read(rm, WSA881X_SPKR_DRV_EN, &val);
+		if (ret < 0)
+			goto fail;
+		if (!(val & 0x80)) {
+			ret = -EIO;
+			goto fail;
+		}
+	}
+	wsa881x_tasha_dump_pa(wsa);
+	dev_info(wsa->dev, "Tasha AUDIO12 speaker PA enabled at minimum gain, boost on\n");
+	return 0;
+fail:
+	/* Best effort cleanup; the existing fail path asserts shutdown GPIO. */
+	regmap_write_bits(rm, WSA881X_SPKR_DRV_EN, 0x80, 0);
+	wsa881x_tasha_boost(wsa, false);
+	wsa881x_tasha_fail(wsa, ret);
+	return ret;
+}
+
+static const struct snd_soc_dapm_widget wsa881x_tasha_widgets[] = {
+	SND_SOC_DAPM_PGA("WSA Input", SND_SOC_NOPM, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY_S("WSA PDM", 1, SND_SOC_NOPM, 0, 0,
+			   wsa881x_tasha_stream_event, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_SUPPLY("WSA DCLK", WSA881X_CDC_DIG_CLK_CTL, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("WSA ACLK", WSA881X_CDC_ANA_CLK_CTL, 0, 0, NULL, 0),
+	SND_SOC_DAPM_SUPPLY("WSA Bandgap", SND_SOC_NOPM, 0, 0,
+			    wsa881x_tasha_bandgap_event,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_DAC("WSA RDAC", NULL, WSA881X_SPKR_DAC_CTL, 7, 0),
+	SND_SOC_DAPM_PGA_E("WSA PA", SND_SOC_NOPM, 0, 0, NULL, 0,
+			   wsa881x_tasha_pa_event, SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("WSA Speaker"),
+};
+
+static const struct snd_soc_dapm_route wsa881x_tasha_routes[] = {
+	{ "WSA RDAC", NULL, "WSA Input" },
+	{ "WSA RDAC", NULL, "WSA PDM" },
+	{ "WSA RDAC", NULL, "WSA DCLK" },
+	{ "WSA RDAC", NULL, "WSA ACLK" },
+	{ "WSA RDAC", NULL, "WSA Bandgap" },
+	{ "WSA PA", NULL, "WSA RDAC" },
+	{ "WSA Speaker", NULL, "WSA PA" },
+};
+
+static const struct snd_soc_component_driver wsa881x_tasha_component = {
+	.name = "WSA881x-Tasha",
+	.probe = wsa881x_component_probe,
+	.dapm_widgets = wsa881x_tasha_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(wsa881x_tasha_widgets),
+	.dapm_routes = wsa881x_tasha_routes,
+	.num_dapm_routes = ARRAY_SIZE(wsa881x_tasha_routes),
+};
+
 static int wsa881x_update_status(struct sdw_slave *slave,
 				 enum sdw_slave_status status)
 {
 	struct wsa881x_priv *wsa881x = dev_get_drvdata(&slave->dev);
 
-	if (status == SDW_SLAVE_UNATTACHED)
+	if (status == SDW_SLAVE_UNATTACHED) {
 		wsa881x->hw_init = false;
+		if (wsa881x->tasha_stream)
+			wsa881x_tasha_fail(wsa881x, -ENODEV);
+	}
 
-	if (status == SDW_SLAVE_ATTACHED && slave->dev_num > 0)
-		wsa881x_init(wsa881x);
+	if (status == SDW_SLAVE_ATTACHED && slave->dev_num > 0) {
+		if (of_device_is_compatible(slave->bus->dev->of_node,
+					    "qcom,wcd9335-soundwire")) {
+			unsigned int id[4];
+			int i, ret;
+
+			/* Only the verified rev 2.0 amplifier is qualified here. */
+			for (i = 0; i < ARRAY_SIZE(id); i++) {
+				ret = regmap_read(wsa881x->regmap, WSA881X_CHIP_ID0 + i,
+						  &id[i]);
+				if (ret) {
+					dev_err(&slave->dev, "Tasha WSA chip ID%d read failed: %d\n", i, ret);
+					return ret;
+				}
+			}
+			dev_info(&slave->dev, "Tasha WSA chip IDs %02x %02x %02x %02x, device %u\n",
+				 id[0], id[1], id[2], id[3], slave->dev_num);
+			if (id[0] != 0 || id[1] != 1 || id[2] != 1 || id[3] != 2)
+				return -ENODEV;
+			if (wsa881x->tasha_failed)
+				return -EIO;
+			ret = wsa881x_init(wsa881x);
+			if (ret) {
+				wsa881x_tasha_fail(wsa881x, ret);
+				return ret;
+			}
+			dev_info(&slave->dev, "Tasha amplifier initialized (PA off)\n");
+			return 0;
+		}
+		return wsa881x_init(wsa881x);
+	}
 
 	return 0;
 }
@@ -1093,10 +1504,8 @@ static int wsa881x_port_prep(struct sdw_slave *slave,
 static int wsa881x_bus_config(struct sdw_slave *slave,
 			      struct sdw_bus_params *params)
 {
-	sdw_write(slave, SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(params->next_bank),
-		  0x01);
-
-	return 0;
+	return sdw_write(slave, SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(params->next_bank),
+			  0x01);
 }
 
 static const struct sdw_slave_ops wsa881x_slave_ops = {
@@ -1150,6 +1559,17 @@ static int wsa881x_probe(struct sdw_slave *pdev,
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
+
+	/* AUDIO05: keep the enumerated Tasha peripheral out of shutdown
+	 * until the legacy bus and its resume sequence have been qualified.
+	 * This does not enable the speaker PA or a data port.
+	 */
+	if (of_device_is_compatible(pdev->bus->dev->of_node,
+				    "qcom,wcd9335-soundwire")) {
+		pm_runtime_forbid(dev);
+		dev_info(dev, "Tasha WSA: runtime autosuspend disabled for bus qualification\n");
+		return devm_snd_soc_register_component(dev, &wsa881x_tasha_component, NULL, 0);
+	}
 
 	return devm_snd_soc_register_component(dev,
 					       &wsa881x_component_drv,

@@ -21,3 +21,12 @@ config QCOM_IPA
 	  of QCOM_Q6V5_COMMON (Y or M).
 
 	  If unsure, say N.
+
+config QCOM_IPA_H918_DIAG
+	tristate "LG H918 IPA 2.5 resource diagnostic (experimental)"
+	depends on QCOM_IPA && OF && COMMON_CLK && QCOM_BAM_DMA && REMOTEPROC && m
+	help
+	  Manually loaded resource and DMA transport bring-up for the LG H918.
+	  Includes an opt-in boot-lifetime experimental IPA2 QMI and MAP
+	  datapath. No automatic probing or subsystem restart support.
+	  Say N unless developing IPA 2.5 support.

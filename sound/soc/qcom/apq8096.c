@@ -6,7 +6,10 @@
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
+#include <sound/pcm_params.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
 #include "common.h"
+#include "qdsp6/q6afe.h"
 
 #define SLIM_MAX_TX_PORTS 16
 #define SLIM_MAX_RX_PORTS 16
@@ -19,6 +22,20 @@ static int apq8096_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
+
+	/* Dedicated H918 speaker BE, matching the working downstream UCM.
+	 * Keep the existing headphone/earpiece and capture links unchanged.
+	 */
+	if (rtd->dai_link->id == SLIMBUS_0_RX &&
+	    !strcmp(rtd->dai_link->name, "H918 Speaker Playback")) {
+		struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+
+		rate->min = rate->max = 192000;
+		channels->min = channels->max = 1;
+		snd_mask_none(fmt);
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
+		return 0;
+	}
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
@@ -43,6 +60,19 @@ static int msm_snd_hw_params(struct snd_pcm_substream *substream,
 		goto end;
 	} else if (ret == -ENOTSUPP) {
 		return 0;
+	}
+
+	if (rtd->dai_link->id == SLIMBUS_0_RX &&
+	    !strcmp(rtd->dai_link->name, "H918 Speaker Playback")) {
+		if (rx_ch_cnt != 1 || rx_ch[0] != 144) {
+			dev_err(rtd->card->dev,
+				"H918 speaker requires exactly RX0 on MIX1 (got %u channels)\n",
+				rx_ch_cnt);
+			return -EINVAL;
+		}
+		dev_info(rtd->card->dev,
+			 "H918 speaker BE: %u Hz, %u bits, %u channel, SLIM slot %u\n",
+			 params_rate(params), params_width(params), params_channels(params), rx_ch[0]);
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -88,12 +118,71 @@ static int apq8096_init(struct snd_soc_pcm_runtime *rtd)
 	return 0;
 }
 
+/* AUDIO13: ESS is I2S, not a SLIMbus codec. */
+static int h918_ess_fixup(struct snd_soc_pcm_runtime *rtd,
+			  struct snd_pcm_hw_params *p)
+{
+	struct snd_interval *rate = hw_param_interval(p, SNDRV_PCM_HW_PARAM_RATE);
+	struct snd_interval *ch = hw_param_interval(p, SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_mask *fmt = hw_param_mask(p, SNDRV_PCM_HW_PARAM_FORMAT);
+	rate->min = rate->max = 192000;
+	ch->min = ch->max = 2;
+	snd_mask_none(fmt);
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
+	return 0;
+}
+
+static int h918_ess_init(struct snd_soc_pcm_runtime *rtd)
+{
+	unsigned int fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF |
+			   SND_SOC_DAIFMT_CBC_CFC;
+	int ret;
+	ret = snd_soc_dai_set_fmt(snd_soc_rtd_to_codec(rtd, 0), fmt);
+	if (ret)
+		return ret;
+	/* CPU endpoint is clock provider (Q6AFE uses endpoint-relative fmt). */
+	return snd_soc_dai_set_fmt(snd_soc_rtd_to_cpu(rtd, 0),
+		SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_BP_FP);
+}
+
+static int h918_ess_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	int ret;
+	ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0),
+			Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT, 12288000, 0);
+	if (!ret)
+		dev_info(rtd->card->dev, "H918 ESS secondary MI2S BCLK 12288000 Hz (192kHz, 24-bit PCM, 32-bit slots)\n");
+	return ret;
+}
+
+static void h918_ess_shutdown(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	int ret = snd_soc_dai_set_sysclk(snd_soc_rtd_to_cpu(rtd, 0),
+			Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT, 0, 0);
+	if (ret)
+		dev_warn(rtd->card->dev, "ESS BCLK disable failed: %d\n", ret);
+}
+
+static const struct snd_soc_ops h918_ess_ops = {
+	.startup = h918_ess_startup,
+	.shutdown = h918_ess_shutdown,
+};
+
 static void apq8096_add_be_ops(struct snd_soc_card *card)
 {
 	struct snd_soc_dai_link *link;
 	int i;
 
 	for_each_card_prelinks(card, i, link) {
+		if (link->no_pcm == 1 && link->id == SECONDARY_MI2S_RX &&
+		    !strcmp(link->name, "H918 ESS Headphone Playback")) {
+			link->be_hw_params_fixup = h918_ess_fixup;
+			link->init = h918_ess_init;
+			link->ops = &h918_ess_ops;
+			continue;
+		}
 		if (link->no_pcm == 1) {
 			link->be_hw_params_fixup = apq8096_be_hw_params_fixup;
 			link->init = apq8096_init;

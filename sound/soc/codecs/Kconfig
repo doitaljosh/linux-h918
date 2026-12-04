@@ -2999,3 +2999,8 @@ config SND_SOC_LPASS_TX_MACRO
 	tristate "Qualcomm TX Macro in LPASS(Low Power Audio SubSystem)"
 
 endmenu
+
+config SND_SOC_ES9218_H918
+	tristate "LG H918 ESS ES9218 headphone DAC"
+	depends on I2C && GPIOLIB
+	select REGMAP_I2C

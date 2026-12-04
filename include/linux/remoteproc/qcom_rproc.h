@@ -17,6 +17,7 @@ enum qcom_ssr_notify_type {
 	QCOM_SSR_AFTER_POWERUP,
 	QCOM_SSR_BEFORE_SHUTDOWN,
 	QCOM_SSR_AFTER_SHUTDOWN,
+	QCOM_SSR_STATUS_UNKNOWN,
 };
 
 struct qcom_ssr_notify_data {
@@ -28,8 +29,14 @@ struct qcom_ssr_notify_data {
 
 void *qcom_register_ssr_notifier(const char *name, struct notifier_block *nb);
 int qcom_unregister_ssr_notifier(void *notify, struct notifier_block *nb);
+enum qcom_ssr_notify_type qcom_ssr_last_status(const char *name);
 
 #else
+
+static inline enum qcom_ssr_notify_type qcom_ssr_last_status(const char *name)
+{
+	return QCOM_SSR_STATUS_UNKNOWN;
+}
 
 static inline void *qcom_register_ssr_notifier(const char *name,
 					       struct notifier_block *nb)
