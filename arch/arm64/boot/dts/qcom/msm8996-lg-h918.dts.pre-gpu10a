@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * LG V20 H918 (T-Mobile), Elsa rev 1.0.
+ *
+ * Stage 0: board identification ONLY. This DT lacks the essential memory
+ * reservations, PMIC supply connections and enabled peripherals for a
+ * safe hardware boot. DO NOT FLASH THIS DTB OR A BOOT IMAGE USING IT.
+ *
+ * Stock LG 3.18 FDT identification, confirmed from H918 rev 1.0 DTB:
+ * qcom,msm-id   = <0xf6 0x30001>;
+ * qcom,pmic-id  = <0x20009 0x10013 0 0>;
+ * qcom,board-id = <0xc08 0>;
+ */
+
+/dts-v1/;
+
+#include "msm8996.dtsi"
+#include "pm8994.dtsi"
+#include "pmi8994.dtsi"
+#include "pmi8996.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+
+/ {
+	model = "LG Electronics LG V20 (H918)";
+	compatible = "lg,h918", "qcom,msm8996";
+	chassis-type = "handset";
+
+	qcom,msm-id = <0xf6 0x30001>;
+	qcom,pmic-id = <0x20009 0x10013 0x0 0x0>;
+	qcom,board-id = <0xc08 0x0>;
+};
+
+/*
+ * Stage 1A: Enable the PMICs and basic UFS host/PHY.
+ * The voltage values follow MSM8996 peer board configurations and are
+ * cross-referenced against LG's 3.18 storage definitions where available.
+ * They have NOT been verified on live H918 mainline hardware.
+ */
+&rpm_requests {
+	regulators {
+		compatible = "qcom,rpm-pm8994-regulators";
+
+		vreg_s4a_1p8: s4 {
+			regulator-name = "vreg_s4a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+		};
+
+		vreg_l12a_1p8: l12 {
+			regulator-name = "vreg_l12a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l20a_2p95: l20 {
+			regulator-name = "vreg_l20a_2p95";
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-allow-set-load;
+		};
+
+		vreg_l25a_1p2: l25 {
+			regulator-name = "vreg_l25a_1p2";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
+			regulator-always-on;
+		};
+
+		vreg_l28a_0p925: l28 {
+			regulator-name = "vreg_l28a_0p925";
+			regulator-min-microvolt = <925000>;
+			regulator-max-microvolt = <925000>;
+			regulator-allow-set-load;
+		};
+	};
+};
+
+&tlmm {
+	ufs_reset_default: ufs-reset-state {
+		pins = "gpio74";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+&ufsphy {
+	vdda-phy-supply = <&vreg_l28a_0p925>;
+	vdda-pll-supply = <&vreg_l12a_1p8>;
+	status = "okay";
+};
+
+&ufshc {
+	vcc-supply = <&vreg_l20a_2p95>;
+	vccq-supply = <&vreg_l25a_1p2>;
+	vccq2-supply = <&vreg_s4a_1p8>;
+	vdd-hba-supply = <&vreg_l25a_1p2>;
+
+	vcc-max-microamp = <600000>;
+	vccq-max-microamp = <450000>;
+	vccq2-max-microamp = <450000>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&ufs_reset_default>;
+	/* H918's FET inverts TLMM GPIO74 at the UFS RESET_N pin. */
+	reset-gpios = <&tlmm 74 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+/*
+ * Stage 1B: LG H918 stock boot-loader memory exclusions.
+ *
+ * Source: H918 stock Android DTB #18 (board-id 0xc08), cross-checked against
+ * the rooted live DTB. The modem/peripheral region boundaries in stock LG
+ * differ from the generic msm8996.dtsi memory map.
+ *
+ * Don't enable rproc or test boot based on this mapping alone. The individual
+ * ADSP/SLPI/GPU/Venus/MBA subdivision is still PROVISIONAL; the LG DTB only
+ * exposes one larger peripheral group. Preserve stock boot/recovery images.
+ *
+ * Keep 0x85800000..0x88000000 secure (hypervisor, XBL, SMEM, TZ).
+ * The generic TZ node extends to 0x88800000, 8 MiB too far for LG's layout.
+ */
+&tz_mem {
+	reg = <0x0 0x86200000 0x0 0x1e00000>;
+};
+
+/* Recreate these with correct unit addresses and stable phandle labels. */
+&{/reserved-memory} {
+	/delete-node/ mpss@88800000;
+	/delete-node/ adsp@8ea00000;
+	/delete-node/ slpi@90500000;
+	/delete-node/ gpu@90f00000;
+	/delete-node/ venus@91000000;
+	/delete-node/ mba@91500000;
+
+	mpss_mem: mpss@88000000 {
+		reg = <0x0 0x88000000 0x0 0x6900000>;
+		no-map;
+	};
+
+	adsp_mem: adsp@8e900000 {
+		reg = <0x0 0x8e900000 0x0 0x1b00000>;
+		no-map;
+	};
+
+	slpi_mem: slpi@90400000 {
+		reg = <0x0 0x90400000 0x0 0xa00000>;
+		no-map;
+	};
+
+	gpu_mem: gpu@90e00000 {
+		compatible = "shared-dma-pool";
+		reg = <0x0 0x90e00000 0x0 0x100000>;
+		no-map;
+	};
+
+	venus_mem: venus@90f00000 {
+		reg = <0x0 0x90f00000 0x0 0x500000>;
+		no-map;
+	};
+
+	mba_mem: mba@91400000 {
+		reg = <0x0 0x91400000 0x0 0x200000>;
+		no-map;
+	};
+
+	/* LG keeps the original panel and HDMI splash buffers reserved. */
+	lg_panel_splash: framebuffer@84201000 {
+		reg = <0x0 0x84201000 0x0 0x15ff000>;
+		no-map;
+	};
+
+	lg_hdmi_splash: framebuffer@b1c00000 {
+		reg = <0x0 0xb1c00000 0x0 0x23ff000>;
+		no-map;
+	};
+
+	/* Protect Android's ramoops and crash-framebuffer storage. */
+	lg_ramoops: memory@c0000000 {
+		reg = <0x0 0xc0000000 0x0 0x100000>;
+		no-map;
+	};
+
+	lg_crash_fb: framebuffer@c0100000 {
+		reg = <0x0 0xc0100000 0x0 0xc00000>;
+		no-map;
+	};
+};
+
+/*
+ * Stage 1C: live H918 bootloader-provided RAM banks.
+ *
+ * Recovered from the rooted stock Oreo H918 /sys/firmware/fdt.
+ * Bank 0: 0x80000000..0x100000000 (2 GiB)
+ * Bank 1: 0x100000000..0x17e4c0000 (0x7e4c0000 bytes).
+ *
+ * Unlike the stock DTB in boot.img (which contains a zero placeholder),
+ * the running FDT contains these two banks after bootloader fixups.
+ * Explicitly provide the measured banks in case a different loader path
+ * does not rewrite /memory. A DTB build does NOT validate bootloader use.
+ */
+&{/memory@80000000} {
+	reg = <0x0 0x80000000 0x0 0x80000000
+	       0x1 0x00000000 0x0 0x7e4c0000>;
+};
+
+/*
+ * Stage 1F USB diagnostic: USB2-only peripheral on the primary DWC3.
+ * The ANX7688 Type-C/PD controller is NOT brought up by this patch.
+ * This is a first enumeration experiment, not production USB-C support.
+ */
+&rpm_requests {
+	regulators {
+		vreg_l24a_3p075: l24 {
+			regulator-name = "vreg_l24a_3p075";
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
+			regulator-allow-set-load;
+		};
+	};
+};
+
+&hsusb_phy1 {
+	vdd-supply = <&vreg_l28a_0p925>;
+	vdda-pll-supply = <&vreg_l12a_1p8>;
+	vdda-phy-dpdm-supply = <&vreg_l24a_3p075>;
+	status = "okay";
+};
+
+&usb3 {
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+};
+
+&usb3_dwc3 {
+	dr_mode = "peripheral";
+	/* Keep SuperSpeed out of the first USB gadget experiment. */
+	phys = <&hsusb_phy1>;
+	phy-names = "usb2-phy";
+	maximum-speed = "high-speed";
+};
+
+/* Stage 4 H918 bus and peripheral experiments. No storage writes here. */
+
+/* Real devices on these buses, per H918 rev 1.0 stock FDT:
+ * BLSP1 QUP3: cameras/eeprom (no drivers instantiated until ported)
+ * BLSP1 QUP6: ANX7688, ES9218, LM3697 (vendor-specific; staged only)
+ * BLSP2 QUP1: SMB1351 secondary charger (vendor-specific; staged only)
+ * BLSP2 QUP2: PN548 NFC (vendor-specific; staged only)
+ * I2C controller driver makes /dev/i2c-X available; doesn't auto-probe chips.
+ */
+&blsp1_i2c3 { clock-frequency = <100000>; status = "okay"; };
+&blsp1_i2c6 { clock-frequency = <100000>; status = "okay"; };
+&blsp2_i2c1 { clock-frequency = <100000>; status = "okay"; };
+&blsp2_i2c2 { clock-frequency = <100000>; status = "okay"; };
+
+/* UART physically used by Broadcom Bluetooth on LG stock firmware.
+ * The HCI chip's regulator-enable, wake GPIOs, chip variant and firmware
+ * loading still need validated DT integration, so no HCI child yet.
+ */
+&blsp1_uart2 { status = "okay"; };
+
+/* H918-UFS3B: enable UFS host and PHY for controlled probing. */
+
+/* Stock H918 I2C endpoints documented, but not electrically enabled by
+ * this file. Creating unsupported compatible nodes would be misleading.
+ * 0x0757a000 : 0x28 ANX7688 Type-C/PD, 0x72 ANX7688 video,
+ *               0x48 ESS ES9218, 0x36 LM3697 backlight.
+ * 0x075b5000 : 0x1d Qualcomm SMB1351 charger.
+ * 0x075b6000 : 0x28 NXP PN548 NFC.
+ * 0x07577000 : LG Qualcomm camera EEPROM/sensors.
+ */
+
+/* Stock LG mapping: PM8994 RESIN Volume Down, PM8994 GPIO2 Volume Up. */
+&pm8994_resin { linux,code = <KEY_VOLUMEDOWN>; status = "okay"; };
+/ {
+    h918_stage4_keys: gpio-keys {
+        compatible = "gpio-keys";
+        vol-up {
+            label = "volume_up";
+            gpios = <&pm8994_gpios 2 GPIO_ACTIVE_LOW>;
+            linux,code = <KEY_VOLUMEUP>;
+            debounce-interval = <15>;
+            wakeup-source;
+        };
+    };
+};
+
+/* H918 rev1.0 SDHC2: PM8994 L21 2.95V, L13 I/O 1.8-2.95V,
+ * TLMM95 active-low card-detect. Restrict speed to 25 MHz initially.
+ */
+&rpm_requests {
+    regulators {
+        vreg_l21a_sd: l21 {
+            regulator-name = "vreg_l21a_sd";
+            regulator-min-microvolt = <2950000>;
+            regulator-max-microvolt = <2950000>;
+            regulator-allow-set-load;
+        };
+        vreg_l13a_sd: l13 {
+            regulator-name = "vreg_l13a_sd";
+            regulator-min-microvolt = <1800000>;
+            regulator-max-microvolt = <2950000>;
+            regulator-allow-set-load;
+        };
+    };
+};
+&tlmm {
+    h918_sd_cd: h918-sd-card-detect-state {
+        pins = "gpio95";
+        function = "gpio";
+        bias-pull-up;
+        input-enable;
+    };
+};
+&sdhc2 {
+    vmmc-supply = <&vreg_l21a_sd>;
+    vqmmc-supply = <&vreg_l13a_sd>;
+    bus-width = <4>;
+    max-frequency = <25000000>;
+    cd-gpios = <&tlmm 95 GPIO_ACTIVE_LOW>;
+    pinctrl-names = "default", "sleep";
+    pinctrl-0 = <&sdc2_state_on &h918_sd_cd>;
+    pinctrl-1 = <&sdc2_state_off &h918_sd_cd>;
+    no-mmc;
+    no-sdio;
+    status = "okay";
+};
+
+/* H918 native display / SW49407.  Based on LG elsa_tmo_us rev1.0.
+ * Option preserve: do not change GPIOs, power, bias or panel DCS state.
+ * This relies on the bootloader having left the panel powered on.
+ * Option cold: requires tested LAB and IBB regulator providers before use.
+ * Qualcomm MMSS/DPU/DSI might still defer on other clock/IOMMU providers.
+ */
+&mdss {
+    status = "okay";
+};
+&mdp {
+    status = "okay";
+};
+&mdss_dsi0_phy {
+    status = "okay";
+};
+&tlmm {
+    h918_dsi_te_default: h918-dsi-te-default-state {
+        pins = "gpio10";
+        function = "mdp_vsync";
+        bias-pull-down;
+        drive-strength = <2>;
+    };
+};
+&mdss_dsi0 {
+    status = "okay";
+    pinctrl-names = "default";
+    pinctrl-0 = <&h918_dsi_te_default>;
+    h918_sw49407: panel@0 {
+        compatible = "lg,sw49407-dsc";
+        reg = <0>;
+        reset-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
+        vddio-gpios = <&tlmm 69 GPIO_ACTIVE_HIGH>;
+        vpnl-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+        /* H918 downstream panel TE is TLMM GPIO10. TODO pinctrl TE. */
+        h918,preserve-bootloader-panel;
+        backlight = <&pmi8994_wled>;
+        lge,second-backlight = <&h918_second_bl>;
+        port {
+            h918_sw49407_in: endpoint {
+                remote-endpoint = <&mdss_dsi0_out>;
+            };
+        };
+    };
+};
+&mdss_dsi0_out {
+    remote-endpoint = <&h918_sw49407_in>;
+};
+&mdss_dsi1 { status = "disabled"; };
+&mdss_dsi1_phy { status = "disabled"; };
+&mdss_hdmi { status = "disabled"; };
+&mdss_hdmi_phy { status = "disabled"; };
+&gpu { status = "disabled"; };
+/* H918-UFS3B: retain the established display/USB baseline. */
+
+
+/* H918-GPU19: Adreno 530 mainline bring-up */
+&gpu {
+    status = "okay";
+};
+
+&gpu_zap_shader {
+    firmware-name = "qcom/a530_zap.mdt";
+};
+
+
+/* H918-GPU21: experimental Adreno 530 VDD_GFX supply */
+
+&pmi8994_spmi_regulators {
+    h918_vdd_gfx: s2 {
+        regulator-name = "h918-vdd-gfx";
+        regulator-min-microvolt = <1015000>;
+        regulator-max-microvolt = <1015000>;
+    };
+};
+
+&mmcc {
+    vdd-gfx-supply = <&h918_vdd_gfx>;
+};
+
+
+/* H918-WLED-MAIN: stock main LCD uses PMI8994 WLED */
+&pmi8994_wled {
+    status = "okay";
+
+    qcom,num-strings = <3>;
+    qcom,enabled-strings = <0 1 2>;
+    qcom,current-limit-microamp = <20000>;
+    qcom,switching-freq = <600>;
+
+    default-brightness = <1024>;
+};
+
+
+/* H918-LM3697-2C: Second Screen backlight, preserve bootloader state.
+ * Deliberately no GPIO, reset or HVLED output remap until cold init is ready.
+ * Main display is driven independently by PMI8994 WLED.
+ */
+&blsp1_i2c6 {
+    status = "okay";
+
+    h918_second_bl: backlight@36 {
+        compatible = "lge,h918-second-screen-lm3697";
+        reg = <0x36>;
+    };
+};
+
+/* TOUCH01: SW49407 SPI touch controller, independent of DSI panel. */
+&tlmm {
+ h918_touch_default: h918-touch-default-state {
+  reset-pins {
+   pins = "gpio89";
+   function = "gpio";
+   drive-strength = <6>;
+   bias-pull-up;
+  };
+  irq-pins {
+   pins = "gpio125";
+   function = "gpio";
+   drive-strength = <2>;
+   bias-pull-up;
+   input-enable;
+  };
+ };
+};
+
+&blsp2_spi6 {
+ cs-gpios = <&tlmm 87 GPIO_ACTIVE_LOW>;
+ status = "okay";
+ touchscreen@0 {
+  compatible = "lge,sw49407";
+  reg = <0>;
+  spi-max-frequency = <1000000>;
+  interrupt-parent = <&tlmm>;
+  interrupts = <125 IRQ_TYPE_EDGE_FALLING>;
+  reset-gpios = <&tlmm 89 GPIO_ACTIVE_LOW>;
+  pinctrl-names = "default";
+  pinctrl-0 = <&h918_touch_default>;
+  touchscreen-size-x = <1440>;
+  touchscreen-size-y = <2720>;
+ };
+};
+
+/*
+ * WIFI01: Broadcom PCIe WLAN bring-up.
+ * Keep WLAN_REG_ON asserted during initial enumeration.
+ */
+
+&pm8994_gpios {
+    pinctrl-names = "default";
+    pinctrl-0 = <&h918_wlan_enable>;
+
+    h918_wlan_enable: wlan-enable-state {
+        pins = "gpio8";
+        function = "normal";
+        power-source = <2>;
+        bias-pull-down;
+        output-high;
+    };
+};
+
+&pcie_phy {
+    vdda-phy-supply = <&vreg_l28a_0p925>;
+    vdda-pll-supply = <&vreg_l12a_1p8>;
+    status = "okay";
+};
+
+&pcie0 {
+    vdda-supply = <&vreg_l28a_0p925>;
+    status = "okay";
+};
+
+&pcie0_port0 {
+    reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+};
+
+
+/*
+ * BT01: Broadcom BCM4358 A3 UART Bluetooth.
+ */
+
+&pm8994_gpios {
+    h918_bt_enable: bt-enable-state {
+        pins = "gpio19";
+        function = "normal";
+        power-source = <2>;
+        bias-disable;
+        output-low;
+    };
+};
+
+&blsp1_uart2 {
+    status = "okay";
+    uart-has-rtscts;
+
+    bluetooth {
+        compatible = "brcm,bcm43540-bt";
+
+        pinctrl-names = "default";
+        pinctrl-0 = <&h918_bt_enable>;
+
+        shutdown-gpios = <&pm8994_gpios 19 GPIO_ACTIVE_HIGH>;
+        device-wakeup-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+
+        max-speed = <921600>;
+    };
+};
+
+
+/* RPROC02: LG H918 sensor DSP */
+&slpi_pil {
+    memory-region = <&slpi_mem>;
+    firmware-name = "qcom/msm8996/slpi.mbn";
+    status = "okay";
+};
+
+/* RPROC03: LG H918 audio DSP */
+&{/reserved-memory} {
+    adsp_rproc_mem: adsp-relocated {
+        size = <0x0 0x01c00000>;
+        alignment = <0x0 0x00100000>;
+        alloc-ranges = <0x0 0x92000000
+                        0x0 0x0e000000>;
+        no-map;
+    };
+};
+
+&adsp_pil {
+    memory-region = <&adsp_rproc_mem>;
+    firmware-name = "qcom/msm8996/adsp.mbn";
+    status = "okay";
+};
+
+/* RPROC03B: ADSP stock peripheral pool */
+&{/reserved-memory} {
+    /delete-node/ adsp-relocated;
+    /delete-node/ slpi@90400000;
+
+    slpi_mem: slpi@90500000 {
+        reg = <0x0 0x90500000 0x0 0x00900000>;
+        no-map;
+    };
+};
+
+&adsp_mem {
+    reg = <0x0 0x8e900000 0x0 0x01c00000>;
+};
+
+&adsp_pil {
+    memory-region = <&adsp_mem>;
+    firmware-name = "qcom/msm8996/adsp.mbn";
+    status = "okay";
+};
+
+&slpi_pil {
+    memory-region = <&slpi_mem>;
+    status = "disabled";
+};
+
+/* RPROC04: Combined DSP layout */
+&{/reserved-memory} {
+    /delete-node/ gpu@90e00000;
+    /delete-node/ venus@90f00000;
+    /delete-node/ mba@91400000;
+
+    gpu_mem: gpu@90f00000 {
+        compatible = "shared-dma-pool";
+        reg = <0x0 0x90f00000 0x0 0x00100000>;
+        no-map;
+    };
+
+    venus_mem: venus@91000000 {
+        reg = <0x0 0x91000000 0x0 0x00500000>;
+        no-map;
+    };
+
+    mba_mem: mba@91500000 {
+        reg = <0x0 0x91500000 0x0 0x00200000>;
+        no-map;
+    };
+};
+
+&adsp_mem {
+    reg = <0x0 0x8e900000 0x0 0x01c00000>;
+};
+
+&slpi_mem {
+    reg = <0x0 0x90500000 0x0 0x00a00000>;
+};
+
+&adsp_pil {
+    memory-region = <&adsp_mem>;
+    firmware-name = "qcom/msm8996/adsp.mbn";
+    status = "okay";
+};
+
+&slpi_pil {
+    memory-region = <&slpi_mem>;
+    firmware-name = "qcom/msm8996/slpi.mbn";
+    status = "okay";
+};
+
+&mss_pil {
+    status = "disabled";
+};
+
+&venus {
+    status = "disabled";
+};
+
+/* RPROC05: LG H918 modem */
+&mss_pil {
+    firmware-name = "qcom/msm8996/mba.mbn",
+                    "qcom/msm8996/modem.mbn";
+    status = "okay";
+};
+
+/* RPROC05B: Modem PLL supply */
+&mss_pil {
+    pll-supply = <&vreg_l12a_1p8>;
+};
+
+/* RPROC06: LG H918 Venus */
+&venus {
+    memory-region = <&venus_mem>;
+    firmware-name = "qcom/msm8996/venus.mbn";
+    status = "okay";
+};
+
+/* AUDIO01A: SLIMbus controller infrastructure */
+&slim_msm {
+    status = "okay";
+
+    slim@1 {
+        reg = <1>;
+        #address-cells = <2>;
+        #size-cells = <0>;
+    };
+};
+
+/* GPU01A: OEM ZAP firmware */
+&{/soc@0/gpu@b00000/zap-shader} {
+    firmware-name = "qcom/msm8996/lg/h918/a530_zap.mdt";
+};
+
+
+/*
+ * H918-GPU06A:
+ *
+ * Diagnostic restriction of Adreno A530 operating points.
+ * Limit initial/resume frequency to 214 MHz while debugging
+ * GPU execution stability and power management.
+ *
+ * Preserve the existing regulator and power-domain topology.
+ */
+&gpu_opp_table {
+    /delete-node/ opp-624000000;
+    /delete-node/ opp-560000000;
+    /delete-node/ opp-510000000;
+    /delete-node/ opp-401800000;
+    /delete-node/ opp-315000000;
+};
+
+
+/*
+ * H918-GPU07A:
+ *
+ * Restore Adreno A530 GPU-to-DDR bandwidth voting using
+ * the generic Linux OPP interconnect infrastructure.
+ *
+ * Peak values from MSM8996 v3 downstream KGSL bus vectors.
+ * Average votes approximate the OEM default 25% policy.
+ *
+ * Keep the GPU06A 214 MHz diagnostic frequency cap.
+ */
+&gpu_opp_table {
+    opp-133000000 {
+        opp-avg-kBps = <400000>;
+        opp-peak-kBps = <1600000>;
+    };
+
+    opp-214000000 {
+        opp-avg-kBps = <600000>;
+        opp-peak-kBps = <2400000>;
+    };
+};
